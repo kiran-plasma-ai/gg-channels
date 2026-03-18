@@ -11,7 +11,7 @@ def format_for_telegram(
 ) -> str:
     """Format agent output for Telegram.
 
-    Joins lines with newlines and truncates to fit Telegram's limits.
+    Filters out tool call indicators and joins with newlines.
 
     Args:
         lines: List of text lines
@@ -23,7 +23,12 @@ def format_for_telegram(
     if not lines:
         return ""
 
-    text = "\n".join(line.strip() for line in lines if line.strip())
+    filtered = [
+        line.strip()
+        for line in lines
+        if line.strip() and not any(ind in line for ind in TOOL_INDICATORS)
+    ]
+    text = "\n".join(filtered)
 
     if len(text) > max_chars:
         text = text[: max_chars - 3] + "..."

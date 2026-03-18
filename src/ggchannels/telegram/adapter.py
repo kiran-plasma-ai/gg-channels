@@ -175,14 +175,8 @@ class TelegramAdapter:
         if not chat:
             return
 
-        lines = capture_tmux(chat.project, lines=100)
-
-        dedup = get_dedup()
-        new_lines = dedup.get_new_lines(chat.project, lines)
-        if not new_lines:
-            return
-
-        cleaned = extract_since_last_input(new_lines, agent=chat.agent)
+        full_lines = capture_tmux(chat.project, lines=200)
+        cleaned = extract_since_last_input(full_lines, agent=chat.agent)
 
         if not cleaned:
             return
