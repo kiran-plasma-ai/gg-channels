@@ -1,0 +1,9 @@
+[
+  "coder> fix the auth bug",
+  "...",
+  "coder: running: cargo build",
+  "Finished dev [unoptimized + debuginfo] target(s) in 0.32s",
+  "coder: running: cargo test",
+  "test result: ok. 1 passed",
+  "coder> "
+]

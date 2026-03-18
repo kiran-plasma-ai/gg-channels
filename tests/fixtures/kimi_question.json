@@ -1,0 +1,7 @@
+[
+  "✨ refactor the codebase",
+  "⠋ Analyzing...",
+  "• Used Shell (find . -name \"*.py\")",
+  "I found 50 Python files. Should I refactor all of them, or just the ones in the src/ directory?",
+  "💫"
+]

@@ -1,0 +1,6 @@
+[
+  "✨ explain the code",
+  "gemini> Analyzing your codebase...",
+  "gemini> I found 15 files. The main entry point is main.py which imports from lib/utils.py",
+  "gemini> "
+]
