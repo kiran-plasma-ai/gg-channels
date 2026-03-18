@@ -95,7 +95,10 @@ class TelegramAdapter:
                 agent=infer_agent(self.default_project),
             )
             current_lines = capture_tmux(self.default_project, lines=500)
-            for line in current_lines:
+            cleaned = extract_since_last_input(
+                current_lines, agent=infer_agent(self.default_project)
+            )
+            for line in cleaned:
                 get_dedup().check_and_add(self.default_project, line)
         return self.chats[chat_id]
 
@@ -177,6 +180,12 @@ class TelegramAdapter:
 
         full_lines = capture_tmux(chat.project, lines=200)
         cleaned = extract_since_last_input(full_lines, agent=chat.agent)
+        dedup = get_dedup()
+        new_cleaned = []
+        for line in cleaned:
+            if dedup.check_and_add(chat.project, line):
+                new_cleaned.append(line)
+        cleaned = new_cleaned
 
         if not cleaned:
             return
