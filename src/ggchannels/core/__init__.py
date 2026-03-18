@@ -1,0 +1,55 @@
+"""ggchannels core - formatters and deduplication."""
+
+from gg_core.core import (
+    DEFAULT_AGENT,
+    AgentState,
+    CleanedLine,
+    LineType,
+    capture_pane,
+    detect_state_from_lines,
+    extract_agent_output,
+    extract_since_last_input,
+    get_pane,
+    infer_agent,
+    infer_agent_from_window,
+    is_idle_from_lines,
+    is_working_from_lines,
+    normalize_agent,
+    send_keys,
+    validate_project,
+)
+
+from .formatters import format_for_telegram, format_for_voice, format_status
+from .tmux import Deduplicator, capture_tmux, get_dedup, send_to_tmux
+
+__all__ = [
+    # Agent (from gg-core)
+    "DEFAULT_AGENT",
+    "infer_agent",
+    "infer_agent_from_window",
+    "normalize_agent",
+    "validate_project",
+    # Extraction (from gg-core)
+    "AgentState",
+    "CleanedLine",
+    "LineType",
+    "extract_agent_output",
+    "extract_since_last_input",
+    "detect_state_from_lines",
+    "is_working_from_lines",
+    "is_idle_from_lines",
+    # Tmux (from gg-core)
+    "capture_pane",
+    "get_pane",
+    "send_keys",
+    # Tmux wrappers (local, with error handling)
+    "capture_tmux",
+    "send_to_tmux",
+    # Formatters
+    "format_for_telegram",
+    "format_for_voice",
+    "format_status",
+    # Deduplicator
+    "Deduplicator",
+    "get_dedup",
+]

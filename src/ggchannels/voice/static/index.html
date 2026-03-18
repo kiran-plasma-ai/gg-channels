@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>gg-voice — GitGantt Voice Interface</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            background: linear-gradient(135deg, #1e3a5f 0%, #0d2137 100%);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            color: #fff;
+        }
+        h1 { margin-bottom: 10px; font-size: 1.5rem; }
+        .subtitle { color: #94a3b8; margin-bottom: 15px; font-size: 0.9rem; }
+
+        .project-bar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 15px;
+            padding: 10px 15px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 8px;
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .project-label { color: #94a3b8; font-size: 0.85rem; }
+        .project-select {
+            background: #1e293b;
+            color: #fff;
+            border: 1px solid #475569;
+            border-radius: 6px;
+            padding: 6px 12px;
+            font-size: 0.9rem;
+            cursor: pointer;
+        }
+        .project-select:hover { border-color: #64748b; }
+
+        .status-bar { display: flex; gap: 15px; margin-bottom: 20px; flex-wrap: wrap; justify-content: center; }
+        .status-item { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; }
+        .status-dot { width: 10px; height: 10px; border-radius: 50%; background: #64748b; transition: all 0.3s; }
+        .status-dot.connected { background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+        .status-dot.error { background: #f87171; box-shadow: 0 0 8px #f87171; }
+        .status-dot.pending { background: #fbbf24; animation: pulse 1s infinite; }
+        .status-dot.speaking { background: #a78bfa; box-shadow: 0 0 8px #a78bfa; animation: pulse 0.5s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+        .history-box {
+            width: 100%; max-width: 500px; max-height: 150px;
+            background: rgba(0,0,0,0.2); border: 1px solid rgba(255,255,255,0.1);
+            border-radius: 8px; padding: 10px; margin-bottom: 15px;
+            overflow-y: auto; font-size: 0.85rem;
+        }
+        .history-entry { margin-bottom: 8px; padding: 6px 10px; border-radius: 6px; }
+        .history-entry.user { background: rgba(59, 130, 246, 0.2); margin-left: 20px; }
+        .history-entry.agent { background: rgba(74, 222, 128, 0.2); margin-right: 20px; }
+        .history-role { font-size: 0.7rem; color: #94a3b8; margin-bottom: 2px; }
+
+        .ptt-container { position: relative; margin: 15px 0; }
+        .ptt-button {
+            width: 120px; height: 120px; border-radius: 50%; border: none;
+            background: linear-gradient(145deg, #3b82f6, #2563eb); color: white;
+            font-size: 1.1rem; font-weight: 600; cursor: pointer;
+            box-shadow: 0 10px 30px rgba(37, 99, 235, 0.4);
+            transition: all 0.2s; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; gap: 5px;
+        }
+        .ptt-button:active, .ptt-button.listening {
+            transform: scale(0.95); background: linear-gradient(145deg, #ef4444, #dc2626);
+            box-shadow: 0 10px 30px rgba(220, 38, 38, 0.4);
+        }
+        .ptt-button:disabled { background: #475569; cursor: not-allowed; box-shadow: none; }
+        .waveform { display: none; align-items: center; gap: 3px; height: 40px; margin-top: 10px; }
+        .waveform.active { display: flex; }
+        .wave-bar { width: 4px; background: #4ade80; border-radius: 2px; animation: wave 0.5s ease-in-out infinite; }
+        .wave-bar:nth-child(1) { animation-delay: 0s; height: 20%; }
+        .wave-bar:nth-child(2) { animation-delay: 0.1s; height: 60%; }
+        .wave-bar:nth-child(3) { animation-delay: 0.2s; height: 100%; }
+        .wave-bar:nth-child(4) { animation-delay: 0.3s; height: 60%; }
+        .wave-bar:nth-child(5) { animation-delay: 0.4s; height: 20%; }
+        @keyframes wave { 0%, 100% { transform: scaleY(0.5); } 50% { transform: scaleY(1); } }
+
+        .response-box {
+            width: 100%; max-width: 500px; min-height: 80px;
+            background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1);
+            border-radius: 12px; padding: 15px; margin: 15px 0;
+            text-align: center; color: #e2e8f0;
+        }
+        .response-box.empty { color: #64748b; font-style: italic; }
+        .response-box.speaking { border-color: #a78bfa; }
+        .response-box.thinking { border-color: #fbbf24; }
+
+        .progress-bar {
+            width: 100%; max-width: 500px; height: 4px;
+            background: rgba(255,255,255,0.1); border-radius: 2px;
+            margin: 10px 0; overflow: hidden;
+        }
+        .progress-fill {
+            height: 100%; width: 0%; background: #3b82f6;
+            border-radius: 2px; transition: width 0.3s;
+        }
+        .progress-fill.active { animation: progress 60s linear; }
+        @keyframes progress { from { width: 0%; } to { width: 100%; } }
+
+        .help-text { color: #64748b; font-size: 0.8rem; margin-top: 10px; max-width: 500px; text-align: center; }
+
+        .debug-section { width: 100%; max-width: 600px; margin-top: 20px; }
+        .debug-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+        .debug-log {
+            background: #0f172a; border: 1px solid #1e293b; border-radius: 8px;
+            padding: 10px; max-height: 150px; overflow-y: auto;
+            font-family: monospace; font-size: 0.8rem;
+        }
+        .debug-log .entry { padding: 2px 0; border-bottom: 1px solid #1e293b; }
+        .debug-log .error { color: #f87171; }
+        .debug-log .success { color: #4ade80; }
+        .debug-log .info { color: #60a5fa; }
+        button.small { padding: 5px 12px; font-size: 0.8rem; background: #374151; border: none; border-radius: 4px; color: #fff; cursor: pointer; }
+        button.small:hover { background: #4b5563; }
+    </style>
+</head>
+<body>
+    <h1>gg-voice</h1>
+    <div class="subtitle">GitGantt Voice Interface</div>
+
+    <div class="project-bar">
+        <span class="project-label">Project:</span>
+        <select class="project-select" id="projectSelect" onchange="switchProject()">
+            <option value="gg-manager">gg-manager</option>
+        </select>
+        <button class="small" onclick="loadProjects()">Refresh</button>
+    </div>
+
+    <div class="status-bar">
+        <div class="status-item"><div class="status-dot" id="wsStatus"></div><span id="wsText">Connecting...</span></div>
+        <div class="status-item"><div class="status-dot" id="micStatus"></div><span id="micText">Mic Ready</span></div>
+        <div class="status-item"><div class="status-dot" id="ttsStatus"></div><span id="ttsText">TTS Ready</span></div>
+    </div>
+
+    <div class="history-box" id="historyBox">
+        <div style="color: #64748b; text-align: center;">Conversation history will appear here</div>
+    </div>
+
+    <div class="ptt-container">
+        <button class="ptt-button" id="pttBtn" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:32px;height:32px;"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+            <span id="btnText">HOLD</span>
+        </button>
+        <div class="waveform" id="waveform"><div class="wave-bar"></div><div class="wave-bar"></div><div class="wave-bar"></div><div class="wave-bar"></div><div class="wave-bar"></div></div>
+    </div>
+
+    <div class="progress-bar" id="progressBar"><div class="progress-fill" id="progressFill"></div></div>
+
+    <div class="response-box empty" id="responseBox">Hold to speak</div>
+
+    <div class="help-text">
+        Hold the button and speak. Release to send.
+    </div>
+
+    <div class="debug-section">
+        <div class="debug-header"><span>Debug</span><div><button class="small" onclick="clearLog()">Clear</button></div></div>
+        <div class="debug-log" id="debugLog"></div>
+    </div>
+
+    <script>
+        const state = {
+            ws: null,
+            reconnectAttempts: 0,
+            maxReconnect: 10,
+            reconnectInterval: 3000,
+            isListening: false,
+            recognition: null,
+            currentTranscript: "",
+            preferredVoice: null,
+            currentProject: "gg-manager",
+            history: [],
+        };
+
+        function log(msg, type="info") {
+            const el = document.getElementById("debugLog");
+            const div = document.createElement("div");
+            div.className = "entry " + type;
+            div.textContent = new Date().toLocaleTimeString() + " " + msg;
+            el.appendChild(div);
+            el.scrollTop = el.scrollHeight;
+        }
+        function clearLog() { document.getElementById("debugLog").innerHTML = ""; }
+
+        function setWsStatus(status, text) {
+            document.getElementById("wsStatus").className = "status-dot " + status;
+            document.getElementById("wsText").textContent = text;
+        }
+
+        async function loadProjects() {
+            try {
+                const res = await fetch("/api/projects");
+                const data = await res.json();
+                const sel = document.getElementById("projectSelect");
+                const cur = sel.value;
+                sel.innerHTML = "";
+                for (const p of (data.projects || [])) {
+                    const opt = document.createElement("option");
+                    opt.value = p.name;
+                    opt.textContent = p.name;
+                    sel.appendChild(opt);
+                }
+                sel.value = cur || state.currentProject;
+                log(`Loaded ${data.projects?.length || 0} projects`, "success");
+            } catch(e) {
+                log("Failed to load projects: " + e.message, "error");
+            }
+        }
+
+        function switchProject() {
+            const sel = document.getElementById("projectSelect");
+            const proj = sel.value;
+            if (proj === state.currentProject) return;
+            state.currentProject = proj;
+            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+                state.ws.send(JSON.stringify({type: "switch_project", project: proj}));
+            }
+            log("Switched to: " + proj, "info");
+            document.getElementById("historyBox").innerHTML = '<div style="color:#64748b;text-align:center;">Loading...</div>';
+        }
+
+        function renderHistory() {
+            const box = document.getElementById("historyBox");
+            if (!state.history.length) {
+                box.innerHTML = '<div style="color:#64748b;text-align:center;">No history</div>';
+                return;
+            }
+            box.innerHTML = "";
+            for (const e of state.history.slice(-10)) {
+                const div = document.createElement("div");
+                div.className = "history-entry " + e.role;
+                div.innerHTML = `<div class="history-role">${e.role}</div><div>${e.content}</div>`;
+                box.appendChild(div);
+            }
+            box.scrollTop = box.scrollHeight;
+        }
+
+        function initTTS() {
+            if (!window.speechSynthesis) {
+                log("TTS not supported", "error");
+                return;
+            }
+            const tryVoices = () => {
+                const voices = window.speechSynthesis.getVoices();
+                const names = ["Google US English", "Samantha", "Karen", "Alex", "Microsoft David", "Microsoft Zira"];
+                for (const n of names) {
+                    const v = voices.find(v => v.name.includes(n));
+                    if (v) { state.preferredVoice = v; log("Voice: " + v.name, "success"); return; }
+                }
+                const en = voices.find(v => v.lang?.startsWith("en"));
+                if (en) state.preferredVoice = en;
+                log("TTS ready: " + (state.preferredVoice?.name || "default"), "info");
+            };
+            tryVoices();
+            window.speechSynthesis.onvoiceschanged = tryVoices;
+        }
+
+        function speak(text) {
+            if (!window.speechSynthesis) return;
+            window.speechSynthesis.cancel();
+            log("Speaking: " + text.substring(0, 60), "info");
+            const u = new SpeechSynthesisUtterance(text);
+            u.rate = 1.0; u.pitch = 1.0; u.volume = 1.0;
+            if (state.preferredVoice) u.voice = state.preferredVoice;
+            const box = document.getElementById("responseBox");
+            box.textContent = text; box.className = "response-box speaking";
+            setWsStatus("speaking", "Speaking...");
+            u.onend = () => {
+                box.classList.remove("speaking");
+                document.getElementById("progressFill").classList.remove("active");
+                setWsStatus("connected", "Connected");
+            };
+            u.onerror = () => {
+                box.classList.remove("speaking");
+                document.getElementById("progressFill").classList.remove("active");
+                setWsStatus("error", "TTS error");
+            };
+            if (window.AudioContext || window.webkitAudioContext) {
+                const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                if (ctx.state === "suspended") ctx.resume();
+            }
+            window.speechSynthesis.speak(u);
+        }
+
+        function connectWs() {
+            if (state.ws) { try { state.ws.close(); } catch(e) {} }
+            log("Connecting...", "info");
+            setWsStatus("pending", "Connecting...");
+            state.ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+            state.ws.onopen = () => {
+                log("Connected", "success");
+                state.reconnectAttempts = 0;
+                setWsStatus("connected", "Connected");
+                document.getElementById("pttBtn").disabled = false;
+            };
+            state.ws.onmessage = (e) => {
+                log("RX: " + e.data.substring(0, 80), "info");
+                try {
+                    const m = JSON.parse(e.data);
+                    if (m.type === "connected") {
+                        state.currentProject = m.project || state.currentProject;
+                        document.getElementById("projectSelect").value = state.currentProject;
+                        state.history = m.history || [];
+                        renderHistory();
+                    } else if (m.type === "agent_response") {
+                        speak(m.text);
+                        state.history.push({role: "agent", content: m.text});
+                        if (state.history.length > 50) state.history = state.history.slice(-50);
+                        renderHistory();
+                    } else if (m.type === "thinking") {
+                        document.getElementById("responseBox").textContent = m.text || "Working...";
+                        document.getElementById("responseBox").className = "response-box thinking";
+                        document.getElementById("progressFill").classList.add("active");
+                    } else if (m.type === "project_changed") {
+                        state.currentProject = m.project;
+                        document.getElementById("projectSelect").value = m.project;
+                        state.history = m.history || [];
+                        renderHistory();
+                    } else if (m.type === "error") {
+                        log("Server: " + (m.message || m.text), "error");
+                        document.getElementById("responseBox").textContent = "Error: " + (m.message || m.text);
+                        document.getElementById("responseBox").className = "response-box";
+                        document.getElementById("progressFill").classList.remove("active");
+                    }
+                } catch(e) { log("Parse error: " + e.message, "error"); }
+            };
+            state.ws.onclose = (e) => {
+                log("Closed: " + e.code, "warn");
+                setWsStatus("error", "Disconnected");
+                document.getElementById("pttBtn").disabled = true;
+                if (state.reconnectAttempts < state.maxReconnect) {
+                    state.reconnectAttempts++;
+                    log("Reconnecting (" + state.reconnectAttempts + ")...", "info");
+                    setTimeout(connectWs, state.reconnectInterval);
+                }
+            };
+            state.ws.onerror = () => { log("WS error", "error"); setWsStatus("error", "Error"); };
+        }
+
+        function sendTranscript(text) {
+            log("Sending: " + text, "info");
+            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) { log("WS not open", "error"); return; }
+            document.getElementById("responseBox").textContent = "Processing...";
+            document.getElementById("responseBox").className = "response-box thinking";
+            document.getElementById("progressFill").classList.add("active");
+            state.ws.send(JSON.stringify({type: "message", text: text}));
+            state.history.push({role: "user", content: text});
+            if (state.history.length > 50) state.history = state.history.slice(-50);
+            renderHistory();
+        }
+
+        function initSpeech() {
+            const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SR) { log("SpeechRecognition not supported", "error"); return null; }
+            const rec = new SR();
+            rec.continuous = false; rec.interimResults = true; rec.lang = "en-US";
+            rec.onstart = () => {
+                log("Listening", "info");
+                state.isListening = true;
+                document.getElementById("pttBtn").classList.add("listening");
+                document.getElementById("btnText").textContent = "Listening...";
+                document.getElementById("waveform").classList.add("active");
+            };
+            rec.onresult = (e) => {
+                let final = "";
+                for (let i = e.resultIndex; i < e.results.length; i++) {
+                    if (e.results[i].isFinal) final += e.results[i][0].transcript;
+                }
+                if (final) { state.currentTranscript = final; log("Heard: " + final, "info"); }
+            };
+            rec.onerror = (e) => { log("SR error: " + e.error, "error"); stopListening(); };
+            rec.onend = () => {
+                log("Recognition done", "info");
+                if (state.isListening && state.currentTranscript) sendTranscript(state.currentTranscript);
+                stopListening();
+            };
+            return rec;
+        }
+
+        function stopListening() {
+            state.isListening = false; state.currentTranscript = "";
+            document.getElementById("pttBtn").classList.remove("listening");
+            document.getElementById("btnText").textContent = "HOLD";
+            document.getElementById("waveform").classList.remove("active");
+        }
+
+        window.onload = () => {
+            log("Loaded", "info");
+            loadProjects();
+            initTTS();
+            state.recognition = initSpeech();
+            connectWs();
+            const btn = document.getElementById("pttBtn");
+            const start = () => {
+                if (!state.recognition || state.isListening) return;
+                state.currentTranscript = "";
+                try { state.recognition.start(); } catch(e) { log("Start: " + e.message, "error"); }
+            };
+            const end = () => {
+                if (!state.recognition || !state.isListening) return;
+                try { state.recognition.stop(); } catch(e) { log("Stop: " + e.message, "error"); }
+            };
+            btn.addEventListener("mousedown", start);
+            btn.addEventListener("mouseup", end);
+            btn.addEventListener("mouseleave", end);
+            btn.addEventListener("touchstart", e => { e.preventDefault(); start(); });
+            btn.addEventListener("touchend", e => { e.preventDefault(); end(); });
+        };
+    </script>
+</body>
+</html>

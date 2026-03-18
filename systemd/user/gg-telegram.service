@@ -1,0 +1,17 @@
+[Unit]
+Description=gg-channels Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gg-channels
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=%h/gg-channels/config/.env
+ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_TELEGRAM_TOKEN} --project $GG_TELEGRAM_PROJECT
+Restart=on-failure
+RestartSec=5
+StartLimitInterval=60
+StartLimitBurst=3
+
+[Install]
+WantedBy=default.target
