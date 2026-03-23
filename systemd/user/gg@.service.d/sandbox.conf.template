@@ -1,0 +1,35 @@
+# Sandbox configuration template for gg-channels
+# Place this in ~/.config/systemd/user/gg@PROJECTNAME.service.d/sandbox.conf
+#
+# Requirements: bubblewrap (bwrap) must be installed: apt install bubblewrap
+#
+# This sandbox restricts the AI agent to only access:
+# 1. Its project directory (~/PROJECTNAME)
+# 2. Required tools (~/.local for kimi-cli)
+# 3. System files (read-only)
+#
+# Usage:
+#   1. Copy this file to: ~/.config/systemd/user/gg@<project>.service.d/sandbox.conf
+#   2. Replace PROJECTNAME with your project name
+#   3. systemctl --user daemon-reload
+#   4. systemctl --user restart gg@<project>
+
+[Service]
+Environment="AGENT_CMD=bwrap \
+  --ro-bind /usr /usr \
+  --ro-bind /lib /lib \
+  --ro-bind /lib64 /lib64 \
+  --ro-bind /bin /bin \
+  --ro-bind /sbin /sbin \
+  --ro-bind /etc /etc \
+  --proc /proc \
+  --dev /dev \
+  --tmpfs /tmp \
+  --bind %h/PROJECTNAME %h/PROJECTNAME \
+  --bind %h/.local %h/.local \
+  --bind %h/.kimi %h/.kimi \
+  --chdir %h/PROJECTNAME \
+  --unshare-all \
+  --share-net \
+  --die-with-parent \
+  %h/.local/bin/kimi-cli -S PROJECTNAME --yes"
