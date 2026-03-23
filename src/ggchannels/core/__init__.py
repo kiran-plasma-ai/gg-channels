@@ -4,11 +4,13 @@ from gg_core.core import (
     DEFAULT_AGENT,
     AgentState,
     CleanedLine,
+    Deduplicator,
     LineType,
     capture_pane,
     detect_state_from_lines,
     extract_agent_output,
     extract_since_last_input,
+    get_dedup,
     get_pane,
     infer_agent,
     infer_agent_from_window,
@@ -20,7 +22,7 @@ from gg_core.core import (
 )
 
 from .formatters import format_for_telegram, format_for_voice, format_status
-from .tmux import Deduplicator, capture_tmux, get_dedup, send_to_tmux
+from .tmux import capture_tmux, send_to_tmux
 
 __all__ = [
     # Agent (from gg-core)

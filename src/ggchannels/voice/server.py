@@ -304,6 +304,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     except WebSocketDisconnect:
         logger.info(f"Session {session_id} disconnected")
+    except Exception:
+        logger.exception(f"Session {session_id} error")
     finally:
         async with sessions_lock:
             sessions.pop(session_id, None)
