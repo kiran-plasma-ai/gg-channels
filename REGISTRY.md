@@ -24,6 +24,7 @@ These are re-exported from `ggchannels.core` for convenience:
 **Tmux utilities (raw)**: `capture_pane`, `get_pane`, `send_keys`
 
 **Tmux wrappers (error-handling)**: `capture_tmux`, `send_to_tmux`
+- Always target window 0 (agent window) to isolate from auxiliary windows
 
 **Cleaning types**: `AgentState`, `CleanedLine`, `LineType`
 
