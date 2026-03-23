@@ -1,6 +1,8 @@
 [Unit]
 Description=gg-channels Voice WebSocket Server
-After=network-online.target
+# Start after the tmux session is ready
+Requires=gg@gg-voice.service
+After=gg@gg-voice.service network-online.target
 Wants=network-online.target
 
 [Service]

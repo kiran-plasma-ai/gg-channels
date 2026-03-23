@@ -68,6 +68,30 @@ gg-channels/
     adapter.py
   voice/
     server.py
+  systemd/user/
+    gg-voice.service
+    gg-telegram.service
+```
+
+## Systemd Deployment
+
+Services depend on gg-core tmux sessions via systemd dependencies:
+
+```
+gg-voice.service ──Requires──┬──► gg@gg-voice.service (tmux + agent)
+                             │
+gg-telegram.service ──Requires──┘
+```
+
+### Quick Start
+
+```bash
+# Copy services
+cp systemd/user/*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+
+# Start (auto-creates tmux sessions)
+systemctl --user start gg-voice gg-telegram
 ```
 
 ---

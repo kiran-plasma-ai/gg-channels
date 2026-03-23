@@ -1,13 +1,15 @@
 [Unit]
 Description=gg-channels Telegram Bot
-After=network.target
+# Start after the tmux session is ready (telegram uses gg-voice project)
+Requires=gg@gg-voice.service
+After=gg@gg-voice.service network.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/gg-channels
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 EnvironmentFile=%h/gg-channels/config/.env
-ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_TELEGRAM_TOKEN} --project $GG_TELEGRAM_PROJECT
+ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_TELEGRAM_TOKEN} --project ${GG_TELEGRAM_PROJECT}
 Restart=on-failure
 RestartSec=5
 StartLimitInterval=60
