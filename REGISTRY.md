@@ -72,6 +72,10 @@ gg-channels/
   systemd/user/
     gg-voice.service
     gg-telegram.service
+    gg-telegram-docent.service
+    gg@.service.d/
+      sandbox-docent.conf.example
+      sandbox.conf.template
 ```
 
 ## Systemd Deployment
@@ -94,6 +98,21 @@ systemctl --user daemon-reload
 # Start (auto-creates tmux sessions)
 systemctl --user start gg-voice gg-telegram
 ```
+
+## Security
+
+### Sandboxing
+
+Production deployments can use bubblewrap (bwrap) to sandbox AI agents:
+
+| Feature | Status |
+|---------|--------|
+| Filesystem isolation | ✅ Restricted to project directory |
+| Network access | ✅ Allowed (required for APIs) |
+| System modifications | ❌ Blocked |
+| Cross-project access | ❌ Blocked |
+
+See `systemd/user/gg@.service.d/sandbox-*.conf` for examples.
 
 ---
 
