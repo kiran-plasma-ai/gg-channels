@@ -9,6 +9,7 @@
 # - Read-write access to ~/gg-docent (project directory)
 # - Read-write access to ~/.local (kimi-cli installation)
 # - Read-write access to ~/.kimi (kimi-cli config)
+# - Read-write access to ~/.agents (agent skills/configs)
 # - Network access (for API calls)
 # - /tmp directory
 #
@@ -31,6 +32,7 @@ Environment="AGENT_CMD=bwrap \
   --bind %h/gg-docent %h/gg-docent \
   --bind %h/.local %h/.local \
   --bind %h/.kimi %h/.kimi \
+  --bind %h/.agents %h/.agents \
   --chdir %h/gg-docent \
   --unshare-all \
   --share-net \

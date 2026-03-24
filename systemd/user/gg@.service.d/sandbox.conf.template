@@ -6,7 +6,8 @@
 # This sandbox restricts the AI agent to only access:
 # 1. Its project directory (~/PROJECTNAME)
 # 2. Required tools (~/.local for kimi-cli)
-# 3. System files (read-only)
+# 3. Agent configs (~/.kimi, ~/.agents)
+# 4. System files (read-only)
 #
 # Usage:
 #   1. Copy this file to: ~/.config/systemd/user/gg@<project>.service.d/sandbox.conf
@@ -28,6 +29,7 @@ Environment="AGENT_CMD=bwrap \
   --bind %h/PROJECTNAME %h/PROJECTNAME \
   --bind %h/.local %h/.local \
   --bind %h/.kimi %h/.kimi \
+  --bind %h/.agents %h/.agents \
   --chdir %h/PROJECTNAME \
   --unshare-all \
   --share-net \
