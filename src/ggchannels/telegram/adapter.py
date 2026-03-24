@@ -27,6 +27,7 @@ from ggchannels.core import (
     format_for_telegram,
     get_dedup,
     infer_agent,
+    is_idle_from_lines,
     send_to_tmux,
     validate_project,
 )
@@ -49,6 +50,9 @@ class ChatState:
     project: str = "gg-manager"
     agent: str = "kimi"
     last_capture_index: int = 0
+    # Waiting state for extended typing indicator
+    waiting_since: float | None = None
+    last_typing: float = 0
 
 
 class TelegramAdapter:
@@ -179,6 +183,32 @@ class TelegramAdapter:
             return
 
         full_lines = capture_tmux(chat.project, lines=200)
+
+        # Handle extended typing indicator and error detection
+        if chat.waiting_since:
+            elapsed = time.time() - chat.waiting_since
+
+            # Refresh typing indicator every 4 seconds
+            if time.time() - chat.last_typing > 4:
+                try:
+                    await self.bot.send_chat_action(chat_id, "typing")
+                    chat.last_typing = time.time()
+                except Exception:
+                    pass  # Ignore typing errors
+
+            # Check if something is wrong (idle when we expect working)
+            if elapsed > 10 and is_idle_from_lines(full_lines):
+                logger.warning(f"Chat {chat_id}: Session idle after {elapsed:.0f}s")
+                try:
+                    await self.bot.send_message(
+                        chat_id,
+                        "⚠️ Session is idle - message may not have been received.\n\n"
+                        "Try: /projects to check status"
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to send warning to {chat_id}: {e}")
+                chat.waiting_since = None  # Clear to prevent spam
+
         cleaned = extract_since_last_input(full_lines, agent=chat.agent)
         dedup = get_dedup()
         new_cleaned = []
@@ -202,6 +232,8 @@ class TelegramAdapter:
                 disable_web_page_preview=True,
             )
             logger.debug(f"Sent to chat {chat_id}: {text[:50]}")
+            # Clear waiting state when we get a response
+            chat.waiting_since = None
         except Exception as e:
             logger.error(f"Failed to send to {chat_id}: {e}")
 
@@ -324,9 +356,15 @@ class TelegramAdapter:
 
         if success:
             logger.debug(f"Sent to tmux: {text[:50]}")
+            # Set waiting state for extended typing indicator
+            chat.waiting_since = time.time()
+            chat.last_typing = time.time()
         else:
             logger.warning(f"send_to_tmux failed for {chat_id}")
-            await update.message.reply_text("Failed to send to agent")
+            await update.message.reply_text(
+                "⚠️ Failed to send to AI session. The session may have stopped.\n\n"
+                "Try: /projects to check status"
+            )
 
 
 async def run(token: str, default_project: str = "gg-manager") -> None:
