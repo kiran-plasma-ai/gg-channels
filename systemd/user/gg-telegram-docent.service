@@ -9,10 +9,9 @@ Type=simple
 WorkingDirectory=%h/gg-channels
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_DOCENT_TOKEN} --project gg-docent
-Restart=on-failure
+# Always restart to handle tmux session restarts
+Restart=always
 RestartSec=5
-StartLimitInterval=60
-StartLimitBurst=3
 
 [Install]
 WantedBy=default.target
