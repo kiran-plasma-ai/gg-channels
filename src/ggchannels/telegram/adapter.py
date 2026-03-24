@@ -197,14 +197,12 @@ class TelegramAdapter:
                     pass  # Ignore typing errors
 
             # Check if something is wrong (idle when we expect working)
-            if elapsed > 10 and is_idle_from_lines(full_lines):
-                logger.warning(f"Chat {chat_id}: Session idle after {elapsed:.0f}s")
+            if elapsed > 30 and is_idle_from_lines(full_lines):
+                # Diagnose the specific issue
+                error_msg = self._diagnose_session_issue(chat.project, full_lines)
+                logger.warning(f"Chat {chat_id}: {error_msg}")
                 try:
-                    await self.bot.send_message(
-                        chat_id,
-                        "⚠️ Session is idle - message may not have been received.\n\n"
-                        "Try: /projects to check status"
-                    )
+                    await self.bot.send_message(chat_id, error_msg)
                 except Exception as e:
                     logger.error(f"Failed to send warning to {chat_id}: {e}")
                 chat.waiting_since = None  # Clear to prevent spam
@@ -240,6 +238,53 @@ class TelegramAdapter:
     def _send_to_tmux(self, project: str, message: str) -> bool:
         """Send message to tmux session."""
         return send_to_tmux(project, message)  # type: ignore[no-any-return]
+
+    def _diagnose_session_issue(self, project: str, lines: list[str]) -> str:
+        """Diagnose why session is not responding and return specific message."""
+        # Check if session has any output at all
+        if not lines or all(not line.strip() for line in lines):
+            return (
+                "⚠️ Session appears empty - the tmux session may have crashed or stopped.\n\n"
+                "Try: /projects to check status\n"
+                "Or: systemctl --user restart gg@" + project
+            )
+
+        # Check for common error patterns in output
+        recent_output = "\n".join(lines[-20:]).lower()
+
+        if "error" in recent_output or "traceback" in recent_output:
+            return (
+                "⚠️ The AI agent encountered an error.\n\n"
+                "Check the tmux session for details:\n"
+                f"tmux attach -t {project}"
+            )
+
+        if "killed" in recent_output or "terminated" in recent_output:
+            return (
+                "⚠️ The AI agent process was killed.\n\n"
+                "Try restarting the session:\n"
+                f"systemctl --user restart gg@{project}"
+            )
+
+        # Check if we see the input marker (✨) - message did arrive
+        has_input_marker = any("✨" in line for line in lines[-50:])
+
+        if has_input_marker:
+            # Message arrived but agent not working
+            return (
+                "⚠️ Message was delivered but the AI agent is not responding.\n\n"
+                "The agent may be:\n"
+                "• Still loading/warming up (wait longer)\n"
+                "• Stuck at a prompt (check with: tmux attach -t {project})\n"
+                "• Disconnected from the API"
+            )
+        else:
+            # No input marker seen - message didn't arrive
+            return (
+                "⚠️ Message may not have reached the AI agent.\n\n"
+                "Try sending your message again, or check:\n"
+                f"tmux attach -t {project}"
+            )
 
     async def _handle_start(self, update: Update, context: CallbackContext) -> None:
         """Handle /start command."""
