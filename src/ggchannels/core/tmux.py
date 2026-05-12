@@ -7,10 +7,10 @@ Deduplication is provided by gg_core.core.Deduplicator.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import libtmux
 from gg_core.core import Deduplicator, get_dedup
-from gg_core.core import send_keys as _send_keys
 
 logger = logging.getLogger(__name__)
 
@@ -19,12 +19,43 @@ __all__ = [
     "get_dedup",
     "capture_tmux",
     "send_to_tmux",
+    "get_project_path",
 ]
 
 
 def _get_server() -> libtmux.Server:
     """Get tmux server instance."""
     return libtmux.Server()
+
+
+def _get_agent_pane(project: str) -> libtmux.Pane | None:
+    """Resolve window 0, pane 0 for a tmux session.
+
+    All channel operations target the first pane of the first window
+    (the agent window) to ensure consistency regardless of which
+    window is currently active.
+
+    Args:
+        project: Tmux session name
+
+    Returns:
+        The agent pane, or None if session/window/pane not found
+    """
+    server = _get_server()
+    session = server.sessions.get(session_name=project)
+    if not session:
+        return None
+
+    windows = list(session.windows)
+    if not windows:
+        return None
+
+    window = sorted(windows, key=lambda w: int(w.window_index))[0]
+    panes = list(window.panes)
+    if not panes:
+        return None
+
+    return panes[0]
 
 
 def capture_tmux(project: str, lines: int = 100) -> list[str]:
@@ -41,30 +72,11 @@ def capture_tmux(project: str, lines: int = 100) -> list[str]:
         List of lines, or empty list on error
     """
     try:
-        server = _get_server()
-        session = server.sessions.get(session_name=project)
-        if not session:
-            logger.debug(f"Session {project} not found")
+        pane = _get_agent_pane(project)
+        if not pane:
+            logger.debug(f"Session/pane not found for {project}")
             return []
 
-        # Get window 0 (agent window) - not the active window
-        windows = list(session.windows)
-        if not windows:
-            logger.debug(f"No windows in session {project}")
-            return []
-
-        # Sort by window index to get window 0
-        window = sorted(windows, key=lambda w: int(w.window_index))[0]
-
-        # Get first pane in that window
-        panes = list(window.panes)
-        if not panes:
-            logger.debug(f"No panes in window 0 of {project}")
-            return []
-
-        pane = panes[0]
-
-        # Capture from this specific pane
         all_lines = pane.capture_pane(start="-", join_wrapped=True, escape_sequences=True)
         return all_lines[-lines:] if len(all_lines) > lines else all_lines
 
@@ -87,30 +99,47 @@ def send_to_tmux(project: str, message: str) -> bool:
         True on success
     """
     try:
-        server = _get_server()
-        session = server.sessions.get(session_name=project)
-        if not session:
-            logger.error(f"Session {project} not found")
+        pane = _get_agent_pane(project)
+        if not pane:
+            logger.error(f"Session/pane not found for {project}")
             return False
 
-        # Get window 0 (agent window)
-        windows = list(session.windows)
-        if not windows:
-            logger.error(f"No windows in session {project}")
-            return False
-
-        window = sorted(windows, key=lambda w: int(w.window_index))[0]
-
-        # Send to first pane in that window
-        panes = list(window.panes)
-        if not panes:
-            logger.error(f"No panes in window 0 of {project}")
-            return False
-
-        pane = panes[0]
         pane.send_keys(message)
         return True
 
     except Exception as e:
         logger.error(f"Failed to send to tmux: {e}")
         return False
+
+
+def get_project_path(project: str) -> Path | None:
+    """Get the current working directory of a tmux session's agent pane.
+
+    Looks up window 0, pane 0 of the session and returns its
+    pane_current_path. This is where uploaded files should be saved.
+
+    Args:
+        project: Tmux session name
+
+    Returns:
+        Path to the session's CWD, or None if session/pane not found
+    """
+    try:
+        pane = _get_agent_pane(project)
+        if not pane:
+            logger.debug(f"Session/pane not found for {project}")
+            return None
+
+        raw = pane.pane_current_path
+        if not raw or not str(raw).strip():
+            logger.debug(f"Empty pane_current_path for {project}")
+            return None
+        path = Path(raw)
+        if path.exists() and path.is_dir():
+            return path
+        logger.debug(f"Pane path does not exist or is not a dir: {path}")
+        return None
+
+    except Exception as e:
+        logger.debug(f"Failed to get project path for {project}: {e}")
+        return None

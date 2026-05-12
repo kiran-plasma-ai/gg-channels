@@ -13,6 +13,8 @@ ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_TELEGRAM_TOKEN} --pr
 # Always restart to handle tmux session restarts
 Restart=always
 RestartSec=5
+StartLimitInterval=60
+StartLimitBurst=3
 
 [Install]
 WantedBy=default.target

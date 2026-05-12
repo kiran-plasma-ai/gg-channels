@@ -2,7 +2,28 @@
 
 from __future__ import annotations
 
-from gg_core.cleaning import TOOL_INDICATORS
+import re
+
+from ggchannels.core import TOOL_INDICATORS
+
+# Status patterns to filter out (not user-facing output)
+STATUS_PATTERNS = [
+    re.compile(r"context:\s*\d+\.\d+%"),  # context: 12.3% (12345/123456)
+    re.compile(r"ctrl-[a-z]:"),  # ctrl-j: newline | /feedback: send feedback
+]
+
+
+def _should_filter_line(line: str) -> bool:
+    """Check if a line should be filtered out.
+
+    Filters tool indicators and status lines that aren't user-facing output.
+    """
+    # Check tool indicators
+    if any(ind in line for ind in TOOL_INDICATORS):
+        return True
+
+    # Check status patterns (search anywhere in line)
+    return any(pattern.search(line) for pattern in STATUS_PATTERNS)
 
 
 def format_for_telegram(
@@ -11,7 +32,7 @@ def format_for_telegram(
 ) -> str:
     """Format agent output for Telegram.
 
-    Filters out tool call indicators and joins with newlines.
+    Filters out tool call indicators and status lines, joins with newlines.
 
     Args:
         lines: List of text lines
@@ -26,7 +47,7 @@ def format_for_telegram(
     filtered = [
         line.strip()
         for line in lines
-        if line.strip() and not any(ind in line for ind in TOOL_INDICATORS)
+        if line.strip() and not _should_filter_line(line)
     ]
     text = "\n".join(filtered)
 
@@ -42,7 +63,7 @@ def format_for_voice(
 ) -> str:
     """Format agent output for voice.
 
-    Filters out tool calls (TTS shouldn't read "Used Shell" etc.).
+    Filters out tool calls (TTS shouldn't read "Used Shell" etc.) and status lines.
     Joins with periods and truncates aggressively.
 
     Args:
@@ -58,7 +79,7 @@ def format_for_voice(
     filtered = [
         line.strip()
         for line in lines
-        if line.strip() and not any(ind in line for ind in TOOL_INDICATORS)
+        if line.strip() and not _should_filter_line(line)
     ]
     text = ". ".join(filtered)
 

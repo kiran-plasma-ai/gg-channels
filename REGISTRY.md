@@ -38,6 +38,7 @@ Connects Telegram chats to GitGantt sessions. Polls tmux at configurable interva
 |--------|---------|------------|
 | poll_interval | 3.0 | Seconds between polls |
 | cold_start_delay | 15.0 | Skip polls on startup |
+| capture_lines | 1000 | Lines captured per poll (large window prevents typing leaks) |
 
 ### Voice
 

@@ -20,9 +20,16 @@ from gg_core.core import (
     send_keys,
     validate_project,
 )
+from gg_core import (
+    SessionError,
+    SessionExists,
+    list_sessions,
+    start_session,
+)
+from gg_core.cleaning import TOOL_INDICATORS
 
 from .formatters import format_for_telegram, format_for_voice, format_status
-from .tmux import capture_tmux, send_to_tmux
+from .tmux import capture_tmux, get_project_path, send_to_tmux
 
 __all__ = [
     # Agent (from gg-core)
@@ -31,6 +38,13 @@ __all__ = [
     "infer_agent_from_window",
     "normalize_agent",
     "validate_project",
+    # Session management (from gg-core)
+    "SessionError",
+    "SessionExists",
+    "list_sessions",
+    "start_session",
+    # Cleaning (from gg-core)
+    "TOOL_INDICATORS",
     # Extraction (from gg-core)
     "AgentState",
     "CleanedLine",
@@ -46,6 +60,7 @@ __all__ = [
     "send_keys",
     # Tmux wrappers (local, with error handling)
     "capture_tmux",
+    "get_project_path",
     "send_to_tmux",
     # Formatters
     "format_for_telegram",

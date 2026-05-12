@@ -5,7 +5,7 @@ description = "GitGantt channels - Telegram and Voice adapters"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "gg-core>=0.1.0",
+    "gg-core>=0.2.0",
     "libtmux>=0.50.0",
     "python-telegram-bot>=20.0",
     "fastapi",

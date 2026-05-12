@@ -6,13 +6,20 @@ Connects Telegram chats to GitGantt sessions via libtmux.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import json
 import logging
+import os
+import signal
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from gg_core import list_sessions as gg_list_sessions
-from telegram import Bot, Update
+# Note: SessionError, SessionExists, start_session, list_sessions
+# are now re-exported from ggchannels.core for consistency
+from telegram import Bot, BotCommand, Update
+from telegram.error import Conflict, TimedOut
 from telegram.ext import (
     Application,
     CallbackContext,
@@ -22,13 +29,19 @@ from telegram.ext import (
 )
 
 from ggchannels.core import (
+    SessionError,
+    SessionExists,
     capture_tmux,
+    detect_state_from_lines,
     extract_since_last_input,
     format_for_telegram,
     get_dedup,
+    get_project_path,
     infer_agent,
     is_idle_from_lines,
+    list_sessions,
     send_to_tmux,
+    start_session,
     validate_project,
 )
 
@@ -37,9 +50,122 @@ _root = logging.getLogger()
 _handler = logging.StreamHandler()
 _handler.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
 _root.addHandler(_handler)
-_root.setLevel(logging.INFO)
+# Allow log level override via environment (e.g., WARNING to reduce noise)
+_log_level = os.environ.get("GG_TELEGRAM_LOG_LEVEL", "INFO").upper()
+_root.setLevel(getattr(logging, _log_level, logging.INFO))
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
+
+
+# ---------------------------------------------------------------------------
+# Health endpoint
+# ---------------------------------------------------------------------------
+
+HEALTH_PORT = int(os.environ.get("GG_TELEGRAM_HEALTH_PORT", "8080"))
+
+
+async def _health_handler(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    """Minimal HTTP health endpoint."""
+    try:
+        request = await reader.read(256)
+        path = request.decode(errors="replace").split(" ")[1] if request else "/"
+
+        if path == "/health":
+            body = json.dumps({"status": "ok", "service": "gg-telegram"})
+            response = (
+                f"HTTP/1.1 200 OK\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+                f"{body}"
+            )
+        else:
+            body = json.dumps({"error": "not found"})
+            response = (
+                f"HTTP/1.1 404 Not Found\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+                f"{body}"
+            )
+
+        writer.write(response.encode())
+        await writer.drain()
+    except ConnectionResetError:
+        pass  # Client disconnected, nothing to do
+    except Exception as e:
+        logger.debug(f"Health handler error: {e}")
+    finally:
+        with suppress(Exception):
+            writer.close()
+            await writer.wait_closed()
+
+
+
+async def _start_health_server() -> asyncio.Server:
+    """Start the TCP health server."""
+    server = await asyncio.start_server(_health_handler, "0.0.0.0", HEALTH_PORT)
+    logger.info(f"Health endpoint listening on :{HEALTH_PORT}/health")
+    return server
+
+
+# ---------------------------------------------------------------------------
+# Lock helpers
+# ---------------------------------------------------------------------------
+
+
+def _acquire_lock(token: str) -> Path | None:
+    """Acquire a lock file to prevent multiple bot instances.
+
+    Returns the lock file path if acquired, None otherwise.
+    """
+    lock_dir = Path.home() / ".cache" / "gg-channels"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_dir / f"telegram-bot-{hash(token) % 10000}.lock"
+
+    try:
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+
+        def release_lock() -> None:
+            with suppress(OSError):
+                lock_file.unlink()
+
+        atexit.register(release_lock)
+        return lock_file
+    except FileExistsError:
+        try:
+            with open(lock_file) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            return None
+        except (ValueError, OSError, ProcessLookupError):
+            with suppress(OSError):
+                lock_file.unlink()
+            return _acquire_lock(token)
+
+
+def _check_single_instance(token: str) -> bool:
+    """Check if this is the only instance running.
+
+    Returns True if we can proceed, False if another instance is detected.
+    """
+    lock_file = _acquire_lock(token)
+    if lock_file is None:
+        logger.error("Another Telegram bot instance is already running!")
+        logger.error("Stop the existing instance before starting a new one:")
+        logger.error("  systemctl --user stop gg-telegram")
+        logger.error("  pkill -f 'gg-telegram'")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Chat state
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -53,6 +179,16 @@ class ChatState:
     # Waiting state for extended typing indicator
     waiting_since: float | None = None
     last_typing: float = 0
+    # Rate limiting: minimum seconds between messages
+    last_message: float = 0
+    # Operational metrics
+    messages_sent: int = field(default=0)
+    errors_seen: int = field(default=0)
+
+
+# ---------------------------------------------------------------------------
+# Adapter
+# ---------------------------------------------------------------------------
 
 
 class TelegramAdapter:
@@ -89,6 +225,12 @@ class TelegramAdapter:
         self._polling = False
         self._poll_task: asyncio.Task[None] | None = None
         self._start_time = time.time()
+        self._poll_count = 0
+        self._last_heartbeat = 0.0
+
+        # Check for single instance
+        if not _check_single_instance(token):
+            raise RuntimeError("Another Telegram bot instance is already running")
 
     def get_chat(self, chat_id: int) -> ChatState:
         """Get or create state for a chat."""
@@ -113,29 +255,120 @@ class TelegramAdapter:
         chat.agent = infer_agent(project)
         chat.last_capture_index = 0
 
+    async def _ensure_session(self, project: str) -> tuple[bool, str | None]:
+        """Ensure a tmux session is running, starting it if necessary.
+
+        Args:
+            project: Project/session name
+
+        Returns:
+            (started, error_message)
+            started: True if the session was started, False if already running
+            error_message: None on success, error string on failure
+        """
+        # Check if already running
+        try:
+            sessions = list_sessions()
+            if project in sessions:
+                return False, None
+        except Exception as e:
+            logger.debug(f"Failed to list sessions: {e}")
+            # Fall through to start attempt
+
+        # Start the session (runs systemd/tmux commands, must use executor)
+        agent = infer_agent(project)
+        try:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, start_session, project, agent)
+            return True, None
+        except SessionExists:
+            return False, None
+        except SessionError as e:
+            return False, str(e)
+        except Exception as e:
+            return False, f"Failed to start session: {e}"
+
     async def start(self) -> None:
         """Start the bot."""
         self.bot = Bot(token=self.token)
-        self.app = Application.builder().token(self.token).build()
+        # Best-practice configuration:
+        # - Timeouts: generous to survive gateway network conditions
+        # - concurrent_updates: handle multiple messages concurrently
+        self.app = (
+            Application.builder()
+            .token(self.token)
+            .connect_timeout(20)
+            .read_timeout(20)
+            .write_timeout(20)
+            .get_updates_connect_timeout(20)
+            .get_updates_read_timeout(20)
+            .pool_timeout(10)
+            .concurrent_updates(True)
+            .post_init(self._post_init)
+            .build()
+        )
 
         # Register handlers
         self.app.add_handler(CommandHandler("start", self._handle_start))
         self.app.add_handler(CommandHandler("project", self._handle_project))
         self.app.add_handler(CommandHandler("switch", self._handle_switch))
         self.app.add_handler(CommandHandler("projects", self._handle_projects))
+        self.app.add_handler(CommandHandler("status", self._handle_status))
+        self.app.add_handler(CommandHandler("connect", self._handle_connect))
         self.app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
         )
+        self.app.add_handler(
+            MessageHandler(filters.Document.ALL, self._handle_document)
+        )
+        self.app.add_handler(
+            MessageHandler(filters.PHOTO, self._handle_photo)
+        )
 
-        await self.app.initialize()
-        await self.app.start()
-        await self.app.updater.start_polling()  # type: ignore[union-attr]
+        # Global error handler for unhandled exceptions in handlers
+        self.app.add_error_handler(self._handle_error)
+
+        try:
+            await self.app.initialize()
+            await self.app.start()
+            await self.app.updater.start_polling()  # type: ignore[union-attr]
+        except Conflict as e:
+            logger.error("=" * 60)
+            logger.error("TELEGRAM BOT CONFLICT ERROR")
+            logger.error("=" * 60)
+            logger.error("Another bot instance with the same token is running!")
+            logger.error("")
+            logger.error("To fix this, stop all other bot instances:")
+            logger.error("  1. systemctl --user stop gg-telegram")
+            logger.error("  2. pkill -f 'gg-telegram'")
+            logger.error("  3. Check for other services:")
+            logger.error("     ps aux | grep telegram")
+            logger.error("")
+            logger.error("Then restart this service:")
+            logger.error("  systemctl --user start gg-telegram")
+            logger.error("=" * 60)
+            raise RuntimeError(
+                "Bot conflict: another instance is already running"
+            ) from e
 
         # Start background polling
         self._polling = True
         self._poll_task = asyncio.create_task(self._poll_loop())
 
         logger.info("Telegram adapter started")
+
+    @staticmethod
+    async def _post_init(application: Application) -> None:
+        """Register bot commands with Telegram (shows in the menu)."""
+        commands = [
+            BotCommand("start", "Start the bot"),
+            BotCommand("project", "Show current project"),
+            BotCommand("switch", "Switch to project (starts if needed)"),
+            BotCommand("connect", "Connect to project (starts if needed)"),
+            BotCommand("projects", "List running projects"),
+            BotCommand("status", "Show bot status"),
+        ]
+        await application.bot.set_my_commands(commands)
 
     async def stop(self) -> None:
         """Stop the bot."""
@@ -150,7 +383,7 @@ class TelegramAdapter:
             await self.app.stop()
             await self.app.shutdown()
 
-        logger.debug("Telegram adapter stopped")
+        logger.info("Telegram adapter stopped")
 
     async def _poll_loop(self) -> None:
         """Poll tmux for all chats and send responses."""
@@ -159,6 +392,16 @@ class TelegramAdapter:
                 await self._poll_all_chats()
             except Exception as e:
                 logger.error(f"Poll error: {e}")
+
+            self._poll_count += 1
+            now = time.time()
+            if now - self._last_heartbeat >= 300:
+                self._last_heartbeat = now
+                logger.info(
+                    f"Heartbeat: {self._poll_count} polls, "
+                    f"{len(self.chats)} chats, "
+                    f"uptime {int(now - self._start_time)}s"
+                )
 
             await asyncio.sleep(self.poll_interval)
 
@@ -175,28 +418,40 @@ class TelegramAdapter:
                 await self._poll_chat(chat_id)
             except Exception as e:
                 logger.error(f"Poll error for chat {chat_id}: {e}")
+                self.chats[chat_id].errors_seen += 1
 
     async def _poll_chat(self, chat_id: int) -> None:
-        """Poll tmux for a single chat and send new responses."""
+        """Poll tmux for a single chat and send new responses.
+
+        Flow:
+        1. Capture tmux output (1000 lines to keep input header visible)
+        2. Detect agent state (WORKING/IDLE)
+        3. Show typing indicator when waiting or agent is working
+        4. Detect errors after 30s idle with pending message
+        5. Skip extraction when idle + no pending message (prevents typing leak)
+        6. Extract, dedup, format, and send to Telegram
+        """
         chat = self.chats.get(chat_id)
         if not chat:
             return
 
-        full_lines = capture_tmux(chat.project, lines=200)
+        full_lines = capture_tmux(chat.project, lines=1000)
 
-        # Handle extended typing indicator and error detection
+        # Detect agent state for typing indicator and error handling
+        agent_state = detect_state_from_lines(full_lines)
+        agent_working = agent_state.name == "WORKING"
+
+        # Show typing indicator when: user waiting (Telegram input) OR agent is working (any input source)
+        if (chat.waiting_since or agent_working) and time.time() - chat.last_typing > 4:
+            try:
+                await self.bot.send_chat_action(chat_id, "typing")
+                chat.last_typing = time.time()
+            except Exception:
+                pass  # Ignore typing errors
+
+        # Error detection only when we sent the message and it's idle after 30s
         if chat.waiting_since:
             elapsed = time.time() - chat.waiting_since
-
-            # Refresh typing indicator every 4 seconds
-            if time.time() - chat.last_typing > 4:
-                try:
-                    await self.bot.send_chat_action(chat_id, "typing")
-                    chat.last_typing = time.time()
-                except Exception:
-                    pass  # Ignore typing errors
-
-            # Check if something is wrong (idle when we expect working)
             if elapsed > 30 and is_idle_from_lines(full_lines):
                 # Diagnose the specific issue
                 error_msg = self._diagnose_session_issue(chat.project, full_lines)
@@ -206,6 +461,11 @@ class TelegramAdapter:
                 except Exception as e:
                     logger.error(f"Failed to send warning to {chat_id}: {e}")
                 chat.waiting_since = None  # Clear to prevent spam
+
+        # Skip extraction when agent is idle and no pending message — prevents
+        # user typing from leaking into Telegram when there's nothing to send.
+        if not agent_working and chat.waiting_since is None:
+            return
 
         cleaned = extract_since_last_input(full_lines, agent=chat.agent)
         dedup = get_dedup()
@@ -223,17 +483,26 @@ class TelegramAdapter:
         if not text:
             return
 
+        # Rate limiting: prevent spam and Telegram rate-limit blocks
+        now = time.time()
+        if now - chat.last_message < 2:
+            logger.debug(f"Rate limited chat {chat_id}: skipping message")
+            return
+
         try:
             await self.bot.send_message(  # type: ignore[union-attr]
                 chat_id=chat_id,
                 text=text,
                 disable_web_page_preview=True,
             )
+            chat.last_message = now
+            chat.messages_sent += 1
             logger.debug(f"Sent to chat {chat_id}: {text[:50]}")
             # Clear waiting state when we get a response
             chat.waiting_since = None
         except Exception as e:
             logger.error(f"Failed to send to {chat_id}: {e}")
+            chat.errors_seen += 1
 
     def _send_to_tmux(self, project: str, message: str) -> bool:
         """Send message to tmux session."""
@@ -286,6 +555,10 @@ class TelegramAdapter:
                 f"tmux attach -t {project}"
             )
 
+    # ------------------------------------------------------------------
+    # Handlers
+    # ------------------------------------------------------------------
+
     async def _handle_start(self, update: Update, context: CallbackContext) -> None:
         """Handle /start command."""
         assert update.effective_chat is not None
@@ -300,9 +573,11 @@ class TelegramAdapter:
             f"Current project: `{project}`\n\n"
             f"Commands:\n"
             f"/project - Show current project\n"
-            f"/switch <name> - Switch to project\n"
-            f"/projects - List available projects\n\n"
-            f"Send messages to interact with the AI agent.",
+            f"/switch `<name>` - Switch to project (starts if needed)\n"
+            f"/connect `<name>` - Connect to project (starts if needed)\n"
+            f"/projects - List running projects\n"
+            f"/status - Show bot status\n\n"
+            f"Send messages or upload files to interact with the AI agent.",
             parse_mode="Markdown",
         )
 
@@ -319,7 +594,17 @@ class TelegramAdapter:
         )
 
     async def _handle_switch(self, update: Update, context: CallbackContext) -> None:
-        """Handle /switch command."""
+        """Handle /switch command — starts project if not running."""
+        await self._handle_connect_or_switch(update, context, command="switch")
+
+    async def _handle_connect(self, update: Update, context: CallbackContext) -> None:
+        """Handle /connect command — starts project if not running."""
+        await self._handle_connect_or_switch(update, context, command="connect")
+
+    async def _handle_connect_or_switch(
+        self, update: Update, context: CallbackContext, *, command: str
+    ) -> None:
+        """Shared logic for /switch and /connect."""
         assert update.effective_chat is not None
         chat_id = update.effective_chat.id
         args = context.args
@@ -327,7 +612,7 @@ class TelegramAdapter:
 
         if not args:
             await update.message.reply_text(
-                "Usage: `/switch <project_name>`\nExample: `/switch myproject`",
+                f"Usage: `/{command} <project_name>`\nExample: `/{command} myproject`",
                 parse_mode="Markdown",
             )
             return
@@ -343,12 +628,29 @@ class TelegramAdapter:
             )
             return
 
+        # Notify user that we're starting (session start can take ~5-10s)
+        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+
+        started, error = await self._ensure_session(project)
+        if error:
+            await update.message.reply_text(
+                f"❌ Failed to start `{project}`:\n{error}",
+                parse_mode="Markdown",
+            )
+            return
+
         self.set_chat_project(chat_id, project)
 
-        await update.message.reply_text(
-            f"Switched to project: `{project}`",
-            parse_mode="Markdown",
-        )
+        if started:
+            await update.message.reply_text(
+                f"✅ Started and switched to project: `{project}`",
+                parse_mode="Markdown",
+            )
+        else:
+            await update.message.reply_text(
+                f"Switched to project: `{project}`",
+                parse_mode="Markdown",
+            )
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
         """Handle /projects command."""
@@ -358,8 +660,9 @@ class TelegramAdapter:
         assert update.message is not None
 
         try:
-            projects = gg_list_sessions()
-        except Exception:
+            projects = list_sessions()
+        except Exception as e:
+            logger.debug(f"Failed to list sessions: {e}")
             projects = []
 
         if not projects:
@@ -381,6 +684,186 @@ class TelegramAdapter:
             parse_mode="Markdown",
         )
 
+    async def _handle_status(self, update: Update, context: CallbackContext) -> None:
+        """Handle /status command."""
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        assert update.message is not None
+
+        uptime = int(time.time() - self._start_time)
+        lines = [
+            "🤖 *Bot Status*",
+            "",
+            f"Project: `{chat.project}`",
+            f"Agent: `{chat.agent}`",
+            f"Messages sent: {chat.messages_sent}",
+            f"Errors: {chat.errors_seen}",
+            f"Uptime: {uptime // 60}m {uptime % 60}s",
+            f"Polls: {self._poll_count}",
+        ]
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode="Markdown",
+        )
+
+    async def _handle_error(
+        self, update: object, context: CallbackContext
+    ) -> None:
+        """Log unhandled errors from Telegram handlers and notify user."""
+        logger.error(
+            f"Unhandled error in handler: {context.error}",
+            exc_info=context.error,
+        )
+        # Notify the user that something went wrong
+        if isinstance(update, Update) and update.effective_chat:
+            with suppress(Exception):
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text="⚠️ An unexpected error occurred. Please try again or check /status.",
+                )
+
+    @staticmethod
+    def _sanitize_filename(name: str) -> str:
+        """Sanitize a filename for safe filesystem storage.
+
+        Strips path traversal, replaces special characters, and limits length.
+        """
+        # Strip any path components
+        name = Path(name).name
+        # Replace non-alphanumeric/safe chars with underscore
+        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+        # Limit length while preserving extension
+        if len(safe) > 128:
+            stem = Path(safe).stem[:120]
+            suffix = Path(safe).suffix
+            safe = stem + suffix
+        return safe or "upload"
+
+    async def _handle_document(self, update: Update, context: CallbackContext) -> None:
+        """Handle uploaded document."""
+        if not update.message or not update.message.document:
+            return
+
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        project = chat.project
+
+        document = update.message.document
+        file_name = self._sanitize_filename(document.file_name or "upload")
+        file_size = document.file_size or 0
+
+        # Telegram bot API limit is 20 MB
+        max_size = 20 * 1024 * 1024
+        if file_size > max_size:
+            await update.message.reply_text(
+                f"❌ File too large ({file_size / 1024 / 1024:.1f} MB). Max 20 MB."
+            )
+            return
+
+        project_path = get_project_path(project)
+        if project_path is None:
+            await update.message.reply_text(
+                f"❌ Cannot find session `{project}`. Start it first with `/switch {project}`."
+            )
+            return
+
+        dest_path = project_path / file_name
+        # Resolve collisions
+        counter = 1
+        stem = Path(file_name).stem
+        suffix = Path(file_name).suffix
+        while dest_path.exists():
+            dest_path = project_path / f"{stem}_{counter}{suffix}"
+            counter += 1
+
+        try:
+            file = await context.bot.get_file(document.file_id)
+            await file.download_to_drive(dest_path)
+        except Exception as e:
+            logger.error(f"Failed to download file for chat {chat_id}: {e}")
+            await update.message.reply_text("❌ Failed to download file. Please try again.")
+            return
+
+        # Build tmux message: caption first (if any), then upload notification
+        caption = update.message.caption
+        parts: list[str] = []
+        if caption:
+            parts.append(
+                f"[Telegram:{chat_id}] {caption}" if self.include_prefix else caption
+            )
+        parts.append(f"📎 User uploaded file: {dest_path.name}")
+        tmux_msg = "\n".join(parts)
+        success = self._send_to_tmux(project, tmux_msg)
+
+        if success:
+            await update.message.reply_text(
+                f"📎 Uploaded `{dest_path.name}` to project `{project}`."
+            )
+        else:
+            await update.message.reply_text(
+                f"⚠️ File saved but could not notify session `{project}`."
+            )
+
+    async def _handle_photo(self, update: Update, context: CallbackContext) -> None:
+        """Handle uploaded photo."""
+        if not update.message or not update.message.photo:
+            return
+
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        project = chat.project
+
+        # Use the highest-resolution photo
+        photo = update.message.photo[-1]
+        file_name = f"photo_{int(time.time())}_{photo.file_unique_id}.jpg"
+
+        project_path = get_project_path(project)
+        if project_path is None:
+            await update.message.reply_text(
+                f"❌ Cannot find session `{project}`. Start it first with `/switch {project}`."
+            )
+            return
+
+        dest_path = project_path / file_name
+        # Resolve collisions (unlikely with timestamp+unique_id, but belt-and-suspenders)
+        counter = 1
+        stem = Path(file_name).stem
+        suffix = Path(file_name).suffix
+        while dest_path.exists():
+            dest_path = project_path / f"{stem}_{counter}{suffix}"
+            counter += 1
+
+        try:
+            file = await context.bot.get_file(photo.file_id)
+            await file.download_to_drive(dest_path)
+        except Exception as e:
+            logger.error(f"Failed to download photo for chat {chat_id}: {e}")
+            await update.message.reply_text("❌ Failed to download photo. Please try again.")
+            return
+
+        # Build tmux message: caption first (if any), then upload notification
+        caption = update.message.caption
+        parts: list[str] = []
+        if caption:
+            parts.append(
+                f"[Telegram:{chat_id}] {caption}" if self.include_prefix else caption
+            )
+        parts.append(f"📎 User uploaded a photo: {dest_path.name}")
+        tmux_msg = "\n".join(parts)
+        success = self._send_to_tmux(project, tmux_msg)
+
+        if success:
+            await update.message.reply_text(
+                f"📎 Uploaded photo to project `{project}`."
+            )
+        else:
+            await update.message.reply_text(
+                f"⚠️ Photo saved but could not notify session `{project}`."
+            )
+
     async def _handle_message(self, update: Update, context: CallbackContext) -> None:
         """Handle incoming message."""
         if not update.message or not update.message.text:
@@ -392,7 +875,7 @@ class TelegramAdapter:
         chat = self.get_chat(chat_id)
         project = chat.project
 
-        logger.info(f"Telegram message from {chat_id}: {text[:50]}")
+        logger.debug(f"Telegram message from {chat_id}: {text[:50]}")
 
         await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
@@ -405,23 +888,74 @@ class TelegramAdapter:
             chat.waiting_since = time.time()
             chat.last_typing = time.time()
         else:
-            logger.warning(f"send_to_tmux failed for {chat_id}")
+            logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
+            # Try to start the session and retry
+            started, error = await self._ensure_session(project)
+            if started and not error:
+                success = self._send_to_tmux(project, formatted)
+                if success:
+                    chat.waiting_since = time.time()
+                    chat.last_typing = time.time()
+                    await update.message.reply_text(
+                        f"✅ Started `{project}` and sent your message."
+                    )
+                    return
+
+            # Still failed — inform user
             await update.message.reply_text(
                 "⚠️ Failed to send to AI session. The session may have stopped.\n\n"
-                "Try: /projects to check status"
+                f"Try: `/switch {project}` to start it, or `/projects` to check status."
             )
 
 
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
 async def run(token: str, default_project: str = "gg-manager") -> None:
-    """Run the Telegram adapter."""
+    """Run the Telegram adapter with retry and health endpoint."""
     adapter = TelegramAdapter(token=token, default_project=default_project)
 
+    # Start health endpoint
+    health_server = await _start_health_server()
+
+    # Retry startup on network errors (exponential backoff)
+    max_retries = 10
+    for attempt in range(1, max_retries + 1):
+        try:
+            await adapter.start()
+            break
+        except TimedOut as e:
+            if attempt == max_retries:
+                logger.error(f"Startup failed after {max_retries} retries: {e}")
+                health_server.close()
+                await health_server.wait_closed()
+                raise
+            delay = min(2 ** attempt, 60)
+            logger.warning(
+                f"Telegram connection timed out (attempt {attempt}/{max_retries}), "
+                f"retrying in {delay}s..."
+            )
+            await asyncio.sleep(delay)
+
+    # Graceful shutdown on SIGTERM
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+
+    def _on_signal(signum: int) -> None:
+        logger.info(f"Received signal {signum}, shutting down...")
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, _on_signal, sig)
+
     try:
-        await adapter.start()
-        while True:
-            await asyncio.sleep(1)
-    except asyncio.CancelledError:
+        await stop_event.wait()
+    finally:
         await adapter.stop()
+        health_server.close()
+        await health_server.wait_closed()
 
 
 def main() -> None:

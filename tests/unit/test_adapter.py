@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -46,6 +46,7 @@ class TestSwitchBehavior:
             patch("ggchannels.telegram.adapter.get_dedup", lambda: mock_core["dedup"]),
             patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
             patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
+            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
@@ -143,6 +144,8 @@ class TestSwitchBehavior:
 
         context = MagicMock()
         context.args = ["gg-manager"]
+        context.bot = MagicMock()
+        context.bot.send_chat_action = AsyncMock()
 
         await adapter._handle_switch(update, context)
 
@@ -245,12 +248,13 @@ class TestDedupPerProject:
             patch("ggchannels.telegram.adapter.capture_tmux") as capture,
             patch(
                 "ggchannels.telegram.adapter.send_to_tmux", return_value=True
-            ) as send,
+            ),
             patch("ggchannels.telegram.adapter.extract_since_last_input") as extract,
             patch("ggchannels.telegram.adapter.format_for_telegram") as fmt,
             patch("ggchannels.telegram.adapter.get_dedup", return_value=mock_dedup),
             patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
+            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
@@ -330,6 +334,9 @@ class TestDedupPerProject:
         adapter.bot = MagicMock()
         adapter.bot.send_message = AsyncMock()
 
+        # Simulate that we sent a message and are waiting for a response
+        adapter.chats[123].waiting_since = time.time()
+
         await adapter._poll_chat(123)
 
         # Dedup key must be gg-manager
@@ -361,6 +368,7 @@ class TestSendToTmux:
             ),
             patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
+            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
@@ -409,3 +417,224 @@ class TestSendToTmux:
 
         update.message.reply_text.assert_called_once()
         assert "Failed" in update.message.reply_text.call_args[0][0]
+
+
+class TestFileUpload:
+    """Test document and photo upload handlers."""
+
+    @pytest.fixture
+    def adapter_with_upload(self):
+        with (
+            patch("ggchannels.telegram.adapter.capture_tmux", return_value=[]),
+            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True) as send,
+            patch(
+                "ggchannels.telegram.adapter.extract_since_last_input", return_value=[]
+            ),
+            patch("ggchannels.telegram.adapter.format_for_telegram", return_value=""),
+            patch(
+                "ggchannels.telegram.adapter.get_dedup",
+                return_value=MagicMock(check_and_add=MagicMock(return_value=True)),
+            ),
+            patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
+            patch("ggchannels.telegram.adapter.validate_project"),
+            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
+            patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
+        ):
+            from ggchannels.telegram.adapter import TelegramAdapter
+
+            adapter = TelegramAdapter(token="test-token", cold_start_delay=0.0)
+            yield adapter, send
+
+    def test_sanitize_filename_strips_path_traversal(self, adapter_with_upload):
+        """_sanitize_filename removes directory components."""
+        adapter, _ = adapter_with_upload
+        assert adapter._sanitize_filename("../../etc/passwd") == "passwd"
+
+    def test_sanitize_filename_replaces_special_chars(self, adapter_with_upload):
+        """_sanitize_filename replaces unsafe characters with underscores."""
+        adapter, _ = adapter_with_upload
+        assert adapter._sanitize_filename("file:name?.txt") == "file_name_.txt"
+
+    def test_sanitize_filename_limits_length(self, adapter_with_upload):
+        """_sanitize_filename truncates very long names while preserving extension."""
+        adapter, _ = adapter_with_upload
+        long_name = "a" * 200 + ".py"
+        result = adapter._sanitize_filename(long_name)
+        assert len(result) <= 128
+        assert result.endswith(".py")
+
+    def test_sanitize_filename_empty_returns_default(self, adapter_with_upload):
+        """_sanitize_filename returns 'upload' for empty input."""
+        adapter, _ = adapter_with_upload
+        assert adapter._sanitize_filename("") == "upload"
+
+    @pytest.mark.asyncio
+    async def test_handle_document_no_session_replies_error(self, adapter_with_upload):
+        """_handle_document replies error when project session not found."""
+        adapter, _ = adapter_with_upload
+        adapter.get_chat(123)
+
+        with patch(
+            "ggchannels.telegram.adapter.get_project_path", return_value=None
+        ):
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=123)
+            update.message = MagicMock()
+            update.message.document = MagicMock(
+                file_id="file1", file_name="test.txt", file_size=100
+            )
+            update.message.reply_text = AsyncMock()
+
+            await adapter._handle_document(update, MagicMock())
+
+            update.message.reply_text.assert_called_once()
+            assert "Cannot find session" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_handle_document_oversized_replies_error(self, adapter_with_upload):
+        """_handle_document rejects files larger than 20 MB."""
+        adapter, _ = adapter_with_upload
+        adapter.get_chat(123)
+
+        update = MagicMock()
+        update.effective_chat = MagicMock(id=123)
+        update.message = MagicMock()
+        update.message.document = MagicMock(
+            file_id="file1", file_name="big.bin", file_size=25 * 1024 * 1024
+        )
+        update.message.reply_text = AsyncMock()
+
+        await adapter._handle_document(update, MagicMock())
+
+        update.message.reply_text.assert_called_once()
+        assert "too large" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_handle_document_success_sends_to_tmux(self, adapter_with_upload, tmp_path):
+        """_handle_document downloads file and notifies tmux session."""
+        adapter, mock_send = adapter_with_upload
+        adapter.get_chat(123)
+
+        with patch(
+            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        ):
+            mock_file = AsyncMock()
+            mock_file.download_to_drive = AsyncMock()
+
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=123)
+            update.message = MagicMock()
+            update.message.document = MagicMock(
+                file_id="file1", file_name="code.py", file_size=100
+            )
+            update.message.caption = None
+            update.message.reply_text = AsyncMock()
+
+            context = MagicMock()
+            context.bot = MagicMock()
+            context.bot.get_file = AsyncMock(return_value=mock_file)
+
+            await adapter._handle_document(update, context)
+
+            context.bot.get_file.assert_called_once_with("file1")
+            mock_file.download_to_drive.assert_called_once()
+            mock_send.assert_called_once()
+            assert "code.py" in mock_send.call_args[0][1]
+            update.message.reply_text.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_handle_photo_success_sends_to_tmux(self, adapter_with_upload, tmp_path):
+        """_handle_photo downloads photo and notifies tmux session."""
+        adapter, mock_send = adapter_with_upload
+        adapter.get_chat(123)
+
+        with patch(
+            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        ):
+            mock_file = AsyncMock()
+            mock_file.download_to_drive = AsyncMock()
+
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=123)
+            update.message = MagicMock()
+            photo = MagicMock(file_id="photo1", file_unique_id="uniq1")
+            update.message.photo = [photo]
+            update.message.caption = None
+            update.message.reply_text = AsyncMock()
+
+            context = MagicMock()
+            context.bot = MagicMock()
+            context.bot.get_file = AsyncMock(return_value=mock_file)
+
+            await adapter._handle_photo(update, context)
+
+            context.bot.get_file.assert_called_once_with("photo1")
+            mock_file.download_to_drive.assert_called_once()
+            mock_send.assert_called_once()
+            assert "photo" in mock_send.call_args[0][1].lower()
+            update.message.reply_text.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_handle_document_with_caption_sends_caption_to_tmux(self, adapter_with_upload, tmp_path):
+        """_handle_document forwards caption text to tmux alongside file."""
+        adapter, mock_send = adapter_with_upload
+        adapter.get_chat(123)
+
+        with patch(
+            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        ):
+            mock_file = AsyncMock()
+            mock_file.download_to_drive = AsyncMock()
+
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=123)
+            update.message = MagicMock()
+            update.message.document = MagicMock(
+                file_id="file1", file_name="code.py", file_size=100
+            )
+            update.message.caption = "fix this bug"
+            update.message.reply_text = AsyncMock()
+
+            context = MagicMock()
+            context.bot = MagicMock()
+            context.bot.get_file = AsyncMock(return_value=mock_file)
+
+            await adapter._handle_document(update, context)
+
+            # Caption and upload notification combined in one message
+            mock_send.assert_called_once()
+            sent_msg = mock_send.call_args[0][1]
+            assert "fix this bug" in sent_msg
+            assert "code.py" in sent_msg
+
+    @pytest.mark.asyncio
+    async def test_handle_photo_with_caption_sends_caption_to_tmux(self, adapter_with_upload, tmp_path):
+        """_handle_photo forwards caption text to tmux alongside photo."""
+        adapter, mock_send = adapter_with_upload
+        adapter.get_chat(123)
+
+        with patch(
+            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        ):
+            mock_file = AsyncMock()
+            mock_file.download_to_drive = AsyncMock()
+
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=123)
+            update.message = MagicMock()
+            photo = MagicMock(file_id="photo1", file_unique_id="uniq1")
+            update.message.photo = [photo]
+            update.message.caption = "see the error here"
+            update.message.reply_text = AsyncMock()
+
+            context = MagicMock()
+            context.bot = MagicMock()
+            context.bot.get_file = AsyncMock(return_value=mock_file)
+
+            await adapter._handle_photo(update, context)
+
+            # Caption and upload notification combined in one message
+            mock_send.assert_called_once()
+            sent_msg = mock_send.call_args[0][1]
+            assert "see the error here" in sent_msg
+            assert "photo" in sent_msg.lower()

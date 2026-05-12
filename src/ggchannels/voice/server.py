@@ -19,12 +19,13 @@ from typing import cast
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from gg_core import list_sessions as gg_list_sessions
-from gg_core import validate_project
+# list_sessions and validate_project now re-exported from ggchannels.core
 from starlette.datastructures import URL
 
 from ggchannels import __version__
 from ggchannels.core import (
+    list_sessions,
+    validate_project,
     AgentState,
     capture_tmux,
     detect_state_from_lines,
@@ -157,13 +158,13 @@ async def wait_for_response(session: VoiceSession) -> str | None:
     while time.time() - start_time < MAX_RESPONSE_WAIT:
         await asyncio.sleep(POLL_INTERVAL)
 
-        all_lines = _capture_tmux(session.project, lines=50)
+        all_lines = _capture_tmux(session.project, lines=1000)
         new_lines = dedup.get_new_lines(session.session_id, all_lines)
         state = detect_state_from_lines(all_lines)
 
         if state == AgentState.IDLE:
             dedup.reset(session.session_id)
-            full_lines = _capture_tmux(session.project, lines=200)
+            full_lines = _capture_tmux(session.project, lines=1000)
             output = extract_since_last_input(full_lines, agent=session.agent)
             formatted = format_for_voice(output)
             logger.info(
@@ -186,7 +187,7 @@ async def wait_for_response(session: VoiceSession) -> str | None:
 
     # Timeout - return partial response
     dedup.reset(session.session_id)
-    full_lines = _capture_tmux(session.project, lines=200)
+    full_lines = _capture_tmux(session.project, lines=1000)
     output = extract_since_last_input(full_lines, agent=session.agent)
     formatted = format_for_voice(output) if output else None
     if formatted:
@@ -232,7 +233,7 @@ async def status() -> dict:
 async def list_projects() -> dict:
     """List active gitgantt projects."""
     try:
-        projects = gg_list_sessions()
+        projects = list_sessions()
     except Exception:
         projects = []
 
