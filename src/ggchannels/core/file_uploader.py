@@ -1,0 +1,65 @@
+"""File upload detector and sender for agent-generated files.
+
+Detects when the agent creates files and sends them to Telegram chats.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# Patterns that indicate file creation in agent output
+FILE_CREATION_PATTERNS = [
+    re.compile(r"[Cc]reated\s+([\w/\-\.]+\.[\w]+)"),
+    re.compile(r"[Gg]enerated\s+([\w/\-\.]+\.[\w]+)"),
+    re.compile(r"[Ww]rote\s+([\w/\-\.]+\.[\w]+)"),
+    re.compile(r"[Ss]aved\s+([\w/\-\.]+\.[\w]+)"),
+    re.compile(r"📎\s*([\w/\-\.]+\.[\w]+)"),
+    re.compile(r"`([\w/\-\.]+\.(?:txt|md|json|csv|mp3|mp4|pdf|png|jpg|jpeg|gif|zip))`"),
+]
+
+
+def detect_created_files(lines: list[str], project_path: Path) -> list[Path]:
+    """Detect file paths mentioned in agent output.
+    
+    Args:
+        lines: Lines from tmux output
+        project_path: Base path for the project
+        
+    Returns:
+        List of resolved file paths that exist
+    """
+    files = []
+    for line in lines:
+        for pattern in FILE_CREATION_PATTERNS:
+            for match in pattern.finditer(line):
+                path_str = match.group(1).strip()
+                # Clean up the path
+                path_str = path_str.strip("`'\"\n")
+                if not path_str:
+                    continue
+                # Resolve relative to project path
+                file_path = project_path / path_str
+                if file_path.exists() and file_path.is_file():
+                    files.append(file_path)
+    return files
+
+
+def format_file_list(files: list[Path]) -> str:
+    """Format a list of files for display."""
+    if not files:
+        return ""
+    parts = ["📎 Generated files:"]
+    for f in files:
+        size = f.stat().st_size
+        if size > 1024 * 1024:
+            size_str = f"{size / 1024 / 1024:.1f} MB"
+        elif size > 1024:
+            size_str = f"{size / 1024:.1f} KB"
+        else:
+            size_str = f"{size} B"
+        parts.append(f"  • {f.name} ({size_str})")
+    return "\n".join(parts)

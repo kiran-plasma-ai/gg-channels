@@ -77,3 +77,9 @@ __all__.extend([
     "scan_file",
     "scan_directory",
 ])
+from .file_uploader import detect_created_files, format_file_list
+
+__all__.extend([
+    "detect_created_files",
+    "format_file_list",
+])

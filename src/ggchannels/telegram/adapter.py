@@ -32,6 +32,7 @@ from ggchannels.core import (
     SessionError,
     SessionExists,
     capture_tmux,
+    detect_created_files,
     detect_state_from_lines,
     extract_since_last_input,
     format_for_telegram,
@@ -186,6 +187,8 @@ class ChatState:
     # Operational metrics
     messages_sent: int = field(default=0)
     errors_seen: int = field(default=0)
+    # Track files already sent to avoid duplicates
+    files_sent: set[str] = field(default_factory=set)
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +508,50 @@ class TelegramAdapter:
         except Exception as e:
             logger.error(f"Failed to send to {chat_id}: {e}")
             chat.errors_seen += 1
+
+        # Check for files created by the agent and send them
+        await self._send_files_if_any(chat_id, chat, full_lines)
+
+    async def _send_files_if_any(
+        self, chat_id: int, chat: ChatState, lines: list[str]
+    ) -> None:
+        """Detect and send files created by the agent."""
+        project_path = get_project_path(chat.project)
+        if project_path is None:
+            return
+
+        files = detect_created_files(lines, project_path)
+        if not files:
+            return
+
+        for file_path in files:
+            file_key = str(file_path)
+            if file_key in chat.files_sent:
+                continue  # Already sent this file
+
+            # Check file size (Telegram limit is 50MB for bots)
+            size = file_path.stat().st_size
+            if size > 50 * 1024 * 1024:
+                logger.warning(f"File too large to send: {file_path} ({size} bytes)")
+                await self.bot.send_message(  # type: ignore[union-attr]
+                    chat_id=chat_id,
+                    text=f"📎 Generated file (too large to send): {file_path.name} ({size / 1024 / 1024:.1f} MB)",
+                )
+                chat.files_sent.add(file_key)
+                continue
+
+            try:
+                logger.info(f"Sending file to chat {chat_id}: {file_path.name}")
+                with open(file_path, "rb") as f:
+                    await self.bot.send_document(  # type: ignore[union-attr]
+                        chat_id=chat_id,
+                        document=f,
+                        caption=f"📎 {file_path.name}",
+                    )
+                chat.files_sent.add(file_key)
+                chat.last_message = time.time()
+            except Exception as e:
+                logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
 
     def _send_to_tmux(self, project: str, message: str) -> bool:
         """Send message to tmux session."""
