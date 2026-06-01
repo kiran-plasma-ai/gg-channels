@@ -467,6 +467,9 @@ class TelegramAdapter:
                     logger.error(f"Failed to send warning to {chat_id}: {e}")
                 chat.waiting_since = None  # Clear to prevent spam
 
+        # Check for files created by the agent (do this before early returns)
+        await self._send_files_if_any(chat_id, chat, full_lines)
+
         # Skip extraction when agent is idle and no pending message — prevents
         # user typing from leaking into Telegram when there's nothing to send.
         if not agent_working and chat.waiting_since is None:
@@ -509,18 +512,17 @@ class TelegramAdapter:
             logger.error(f"Failed to send to {chat_id}: {e}")
             chat.errors_seen += 1
 
-        # Check for files created by the agent and send them
-        await self._send_files_if_any(chat_id, chat, full_lines)
-
     async def _send_files_if_any(
         self, chat_id: int, chat: ChatState, lines: list[str]
     ) -> None:
         """Detect and send files created by the agent."""
         project_path = get_project_path(chat.project)
         if project_path is None:
+            logger.debug(f"No project path for {chat.project}, skipping file detection")
             return
 
         files = detect_created_files(lines, project_path)
+        logger.debug(f"File detection for {chat.project}: found {len(files)} files")
         if not files:
             return
 
