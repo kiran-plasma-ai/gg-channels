@@ -51,6 +51,10 @@ def scan_file(file_path: Path) -> None:
     if file_path.name in SENSITIVE_NAMES:
         raise ScanError(f"Sensitive filename: {file_path.name}")
     
+    # Also block files ending with sensitive names (e.g., config.env)
+    if any(file_path.name.endswith(name) for name in SENSITIVE_NAMES):
+        raise ScanError(f"Sensitive filename: {file_path.name}")
+    
     if any(file_path.name.startswith(s) for s in SENSITIVE_SUFFIXES):
         raise ScanError(f"Sensitive filename: {file_path.name}")
     

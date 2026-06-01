@@ -18,8 +18,8 @@ CREDENTIAL_PATTERNS = [
     (re.compile(r"(password\s*[:=]\s*)\S+"), r"\1***REDACTED***"),
     (re.compile(r"(token\s*[:=]\s*)[\w\-]{10,}"), r"\1***REDACTED***"),
     (re.compile(r"(secret\s*[:=]\s*)\S+"), r"\1***REDACTED***"),
-    (re.compile(r"(sk-[a-zA-Z0-9]{10,})"), r"***REDACTED***"),
-    (re.compile(r"(pk-[a-zA-Z0-9]{10,})"), r"***REDACTED***"),
+    (re.compile(r"(sk-[a-zA-Z0-9-]{10,})"), r"***REDACTED***"),
+    (re.compile(r"(pk-[a-zA-Z0-9-]{10,})"), r"***REDACTED***"),
     (re.compile(r"(Bearer\s+)[\w\-]{10,}"), r"\1***REDACTED***"),
     (re.compile(r"(-----BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY-----)"), r"***REDACTED***"),
 ]
