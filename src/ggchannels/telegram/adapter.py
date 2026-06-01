@@ -40,6 +40,8 @@ from ggchannels.core import (
     infer_agent,
     is_idle_from_lines,
     list_sessions,
+    scan_file,
+    ScanError,
     send_to_tmux,
     start_session,
     validate_project,
@@ -786,6 +788,21 @@ class TelegramAdapter:
             await update.message.reply_text("❌ Failed to download file. Please try again.")
             return
 
+        # Scan the file for security issues
+        try:
+            scan_file(dest_path)
+        except ScanError as e:
+            logger.warning(f"File upload rejected for chat {chat_id}: {e}")
+            # Remove the file since it failed scan
+            try:
+                dest_path.unlink()
+            except OSError:
+                pass
+            await update.message.reply_text(
+                f"🛡️ File rejected: {e}\n\nThe file failed security scanning. Please check the file and try again."
+            )
+            return
+
         # Build tmux message: caption first (if any), then upload notification
         caption = update.message.caption
         parts: list[str] = []
@@ -842,6 +859,22 @@ class TelegramAdapter:
         except Exception as e:
             logger.error(f"Failed to download photo for chat {chat_id}: {e}")
             await update.message.reply_text("❌ Failed to download photo. Please try again.")
+            return
+
+        # Scan the file for security issues
+        try:
+            scan_file(dest_path)
+        except ScanError as e:
+            logger.warning(f"Photo upload rejected for chat {chat_id}: {e}")
+            try:
+                dest_path.unlink()
+            except OSError:
+                pass
+            await update.message.reply_text(
+                f"🛡️ Photo rejected: {e}\n\n"
+                f"The photo failed security scanning. "
+                f"Please check the file and try again."
+            )
             return
 
         # Build tmux message: caption first (if any), then upload notification

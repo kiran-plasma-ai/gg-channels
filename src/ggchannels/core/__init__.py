@@ -70,3 +70,10 @@ __all__ = [
     "Deduplicator",
     "get_dedup",
 ]
+from .file_scanner import ScanError, scan_file, scan_directory
+
+__all__.extend([
+    "ScanError",
+    "scan_file",
+    "scan_directory",
+])

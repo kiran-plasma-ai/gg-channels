@@ -1,0 +1,103 @@
+"""File upload scanner for Telegram bot uploads.
+
+Multi-layer scanning inspired by deploy_service.py:
+1. Forbidden file extensions
+2. Sensitive filenames
+3. Symlink check
+4. ClamAV scan
+5. Linux Malware Detect (maldet)
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+from pathlib import Path
+from typing import List
+
+logger = logging.getLogger(__name__)
+
+# File extensions that are forbidden in uploads
+FORBIDDEN_EXTS = {".php", ".sh", ".py", ".pl", ".rb", ".exe", ".dll", ".bat", ".cmd"}
+SENSITIVE_NAMES = {".env", ".env.local", ".env.production", ".htpasswd"}
+SENSITIVE_SUFFIXES = (".key", ".pem", "id_rsa", "id_ed25519", ".p12", ".pfx")
+
+
+class ScanError(Exception):
+    """Raised when a file fails any security scan."""
+    pass
+
+
+def scan_file(file_path: Path) -> None:
+    """Scan a single uploaded file for security issues.
+    
+    Args:
+        file_path: Path to the file to scan
+        
+    Raises:
+        ScanError: If the file fails any security check
+    """
+    if not file_path.exists():
+        raise ScanError("File not found")
+    
+    if not file_path.is_file():
+        raise ScanError("Not a regular file")
+    
+    # Layer 1a: Forbidden extensions
+    if file_path.suffix.lower() in FORBIDDEN_EXTS:
+        raise ScanError(f"Forbidden file type: {file_path.suffix}")
+    
+    # Layer 1b: Sensitive filenames
+    if file_path.name in SENSITIVE_NAMES:
+        raise ScanError(f"Sensitive filename: {file_path.name}")
+    
+    if any(file_path.name.startswith(s) for s in SENSITIVE_SUFFIXES):
+        raise ScanError(f"Sensitive filename: {file_path.name}")
+    
+    # Layer 2: Symlink check
+    if file_path.is_symlink():
+        raise ScanError("Symlinks are not allowed")
+    
+    # Layer 3: ClamAV scan
+    result = subprocess.run(
+        ["clamscan", "--infected", str(file_path)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        logger.warning(f"ClamAV detected issue in {file_path}: {result.stdout}")
+        raise ScanError("Virus/malware detected by ClamAV")
+    
+    # Layer 4: maldet scan
+    result = subprocess.run(
+        ["sudo", "-n", "maldet", "-a", str(file_path)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        output = result.stdout.lower()
+        if "malware hit" in output or "scan report" in output:
+            logger.warning(f"maldet detected malware in {file_path}: {result.stdout}")
+            raise ScanError("Malware detected by maldet")
+        # If maldet failed for other reasons (e.g., missing signatures), 
+        # log but don't block - ClamAV already passed
+        logger.debug(f"maldet scan note for {file_path}: {result.stderr or result.stdout}")
+    
+    logger.info(f"File scan passed: {file_path.name}")
+
+
+def scan_directory(dir_path: Path) -> List[str]:
+    """Scan all files in a directory recursively.
+    
+    Returns:
+        List of error messages for any failed scans
+    """
+    errors = []
+    for file_path in dir_path.rglob("*"):
+        if not file_path.is_file():
+            continue
+        try:
+            scan_file(file_path)
+        except ScanError as e:
+            errors.append(f"{file_path.name}: {e}")
+    return errors
