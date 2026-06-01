@@ -29,6 +29,7 @@ from telegram.ext import (
 )
 
 from ggchannels.core import (
+    ScanError,
     SessionError,
     SessionExists,
     capture_tmux,
@@ -42,7 +43,6 @@ from ggchannels.core import (
     is_idle_from_lines,
     list_sessions,
     scan_file,
-    ScanError,
     send_to_tmux,
     start_session,
     validate_project,
@@ -263,6 +263,9 @@ class TelegramAdapter:
     async def _ensure_session(self, project: str) -> tuple[bool, str | None]:
         """Ensure a tmux session is running, starting it if necessary.
 
+        Creates the project directory (~/projectname) before starting so the
+        agent has a dedicated workspace instead of running in the home dir.
+
         Args:
             project: Project/session name
 
@@ -279,6 +282,15 @@ class TelegramAdapter:
         except Exception as e:
             logger.debug(f"Failed to list sessions: {e}")
             # Fall through to start attempt
+
+        # Create project directory so the agent works there, not in ~
+        project_dir = Path.home() / project
+        try:
+            project_dir.mkdir(parents=True, exist_ok=True)
+            logger.info(f"Project directory ready: {project_dir}")
+        except OSError as e:
+            logger.warning(f"Failed to create project directory {project_dir}: {e}")
+            # Continue anyway - session start may still work
 
         # Start the session (runs systemd/tmux commands, must use executor)
         agent = infer_agent(project)
@@ -544,7 +556,12 @@ class TelegramAdapter:
                 continue
 
             # Check file size (Telegram limit is 50MB for bots)
-            size = file_path.stat().st_size
+            try:
+                size = file_path.stat().st_size
+            except OSError:
+                logger.warning(f"File disappeared before sending: {file_path}")
+                chat.files_sent.add(file_key)
+                continue
             if size > 50 * 1024 * 1024:
                 logger.warning(f"File too large to send: {file_path} ({size} bytes)")
                 await self.bot.send_message(  # type: ignore[union-attr]
@@ -564,6 +581,9 @@ class TelegramAdapter:
                     )
                 chat.files_sent.add(file_key)
                 chat.last_message = time.time()
+            except FileNotFoundError:
+                logger.warning(f"File disappeared before sending: {file_path}")
+                chat.files_sent.add(file_key)
             except Exception as e:
                 logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
 
@@ -856,10 +876,8 @@ class TelegramAdapter:
         except ScanError as e:
             logger.warning(f"File upload rejected for chat {chat_id}: {e}")
             # Remove the file since it failed scan
-            try:
+            with suppress(OSError):
                 dest_path.unlink()
-            except OSError:
-                pass
             await update.message.reply_text(
                 f"🛡️ File rejected: {e}\n\nThe file failed security scanning. Please check the file and try again."
             )
@@ -928,10 +946,8 @@ class TelegramAdapter:
             scan_file(dest_path)
         except ScanError as e:
             logger.warning(f"Photo upload rejected for chat {chat_id}: {e}")
-            try:
+            with suppress(OSError):
                 dest_path.unlink()
-            except OSError:
-                pass
             await update.message.reply_text(
                 f"🛡️ Photo rejected: {e}\n\n"
                 f"The photo failed security scanning. "

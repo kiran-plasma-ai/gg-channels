@@ -438,6 +438,7 @@ class TestFileUpload:
             patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
             patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
+            patch("ggchannels.telegram.adapter.scan_file"),  # Mock security scan
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter

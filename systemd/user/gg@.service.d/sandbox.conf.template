@@ -1,5 +1,5 @@
-# Sandbox configuration template for gg-channels
-# Place this in ~/.config/systemd/user/gg@PROJECTNAME.service.d/sandbox.conf
+# Sandbox configuration for gg-channels
+# Place this in ~/.config/systemd/user/gg@<project>.service.d/sandbox.conf
 #
 # Requirements: bubblewrap (bwrap) must be installed: apt install bubblewrap
 #
@@ -11,9 +11,8 @@
 #
 # Usage:
 #   1. Copy this file to: ~/.config/systemd/user/gg@<project>.service.d/sandbox.conf
-#   2. Replace PROJECTNAME with your project name
-#   3. systemctl --user daemon-reload
-#   4. systemctl --user restart gg@<project>
+#   2. systemctl --user daemon-reload
+#   3. systemctl --user restart gg@<project>
 
 [Service]
 Environment="AGENT_CMD=bwrap \
@@ -26,12 +25,12 @@ Environment="AGENT_CMD=bwrap \
   --proc /proc \
   --dev /dev \
   --tmpfs /tmp \
-  --bind %h/PROJECTNAME %h/PROJECTNAME \
+  --bind %h/%i %h/%i \
   --bind %h/.local %h/.local \
   --bind %h/.kimi %h/.kimi \
   --bind %h/.agents %h/.agents \
-  --chdir %h/PROJECTNAME \
+  --chdir %h/%i \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.local/bin/kimi-cli -S PROJECTNAME --yes"
+  %h/.local/bin/kimi-cli -S %i --yes"

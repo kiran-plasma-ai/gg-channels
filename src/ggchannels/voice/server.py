@@ -19,13 +19,12 @@ from typing import cast
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
+
 # list_sessions and validate_project now re-exported from ggchannels.core
 from starlette.datastructures import URL
 
 from ggchannels import __version__
 from ggchannels.core import (
-    list_sessions,
-    validate_project,
     AgentState,
     capture_tmux,
     detect_state_from_lines,
@@ -33,7 +32,9 @@ from ggchannels.core import (
     format_for_voice,
     get_dedup,
     infer_agent,
+    list_sessions,
     send_to_tmux,
+    validate_project,
 )
 
 logger = logging.getLogger(__name__)

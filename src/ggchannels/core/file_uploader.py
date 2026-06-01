@@ -25,15 +25,16 @@ FILE_CREATION_PATTERNS = [
 
 def detect_created_files(lines: list[str], project_path: Path) -> list[Path]:
     """Detect file paths mentioned in agent output.
-    
+
     Args:
         lines: Lines from tmux output
         project_path: Base path for the project
-        
+
     Returns:
         List of resolved file paths that exist
     """
     files = []
+    seen: set[Path] = set()
     for line in lines:
         for pattern in FILE_CREATION_PATTERNS:
             for match in pattern.finditer(line):
@@ -43,8 +44,14 @@ def detect_created_files(lines: list[str], project_path: Path) -> list[Path]:
                 if not path_str:
                     continue
                 # Resolve relative to project path
-                file_path = project_path / path_str
-                if file_path.exists() and file_path.is_file():
+                file_path = (project_path / path_str).resolve()
+                # Security: ensure resolved path is still within project_path
+                try:
+                    file_path.relative_to(project_path.resolve())
+                except ValueError:
+                    continue  # Path traversal attempt, skip
+                if file_path.exists() and file_path.is_file() and file_path not in seen:
+                    seen.add(file_path)
                     files.append(file_path)
     return files
 
@@ -55,7 +62,10 @@ def format_file_list(files: list[Path]) -> str:
         return ""
     parts = ["📎 Generated files:"]
     for f in files:
-        size = f.stat().st_size
+        try:
+            size = f.stat().st_size
+        except OSError:
+            size = 0
         if size > 1024 * 1024:
             size_str = f"{size / 1024 / 1024:.1f} MB"
         elif size > 1024:

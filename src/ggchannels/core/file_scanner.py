@@ -13,7 +13,6 @@ from __future__ import annotations
 import logging
 import subprocess
 from pathlib import Path
-from typing import List
 
 logger = logging.getLogger(__name__)
 
@@ -30,74 +29,93 @@ class ScanError(Exception):
 
 def scan_file(file_path: Path) -> None:
     """Scan a single uploaded file for security issues.
-    
+
     Args:
         file_path: Path to the file to scan
-        
+
     Raises:
         ScanError: If the file fails any security check
     """
     if not file_path.exists():
         raise ScanError("File not found")
-    
+
     if not file_path.is_file():
         raise ScanError("Not a regular file")
-    
+
     # Layer 1a: Forbidden extensions
     if file_path.suffix.lower() in FORBIDDEN_EXTS:
         raise ScanError(f"Forbidden file type: {file_path.suffix}")
-    
+
     # Layer 1b: Sensitive filenames
     if file_path.name in SENSITIVE_NAMES:
         raise ScanError(f"Sensitive filename: {file_path.name}")
-    
+
     # Also block files ending with sensitive names (e.g., config.env)
     if any(file_path.name.endswith(name) for name in SENSITIVE_NAMES):
         raise ScanError(f"Sensitive filename: {file_path.name}")
-    
-    if any(file_path.name.startswith(s) for s in SENSITIVE_SUFFIXES):
+
+    if any(file_path.name.endswith(s) for s in SENSITIVE_SUFFIXES):
         raise ScanError(f"Sensitive filename: {file_path.name}")
-    
+
     # Layer 2: Symlink check
     if file_path.is_symlink():
         raise ScanError("Symlinks are not allowed")
-    
+
     # Layer 3: ClamAV scan
-    result = subprocess.run(
-        ["clamscan", "--infected", str(file_path)],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        logger.warning(f"ClamAV detected issue in {file_path}: {result.stdout}")
-        raise ScanError("Virus/malware detected by ClamAV")
-    
+    try:
+        result = subprocess.run(
+            ["clamscan", "--infected", str(file_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        logger.warning(f"ClamAV unavailable or timed out for {file_path}: {e}")
+        result = None
+
+    if result is not None:
+        if result.returncode == 1:
+            logger.warning(f"ClamAV detected infection in {file_path}: {result.stdout}")
+            raise ScanError("Virus/malware detected by ClamAV")
+        elif result.returncode == 2:
+            logger.warning(f"ClamAV scan error for {file_path}: {result.stderr or result.stdout}")
+            # Don't block on scanner errors, but log them
+
     # Layer 4: maldet scan
-    result = subprocess.run(
-        ["sudo", "-n", "maldet", "-a", str(file_path)],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
+    try:
+        result = subprocess.run(
+            ["sudo", "-n", "maldet", "-a", str(file_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        logger.warning(f"maldet unavailable or timed out for {file_path}: {e}")
+        result = None
+
+    if result is not None and result.returncode != 0:
         output = result.stdout.lower()
         if "malware hit" in output or "scan report" in output:
             logger.warning(f"maldet detected malware in {file_path}: {result.stdout}")
             raise ScanError("Malware detected by maldet")
-        # If maldet failed for other reasons (e.g., missing signatures), 
+        # If maldet failed for other reasons (e.g., missing signatures),
         # log but don't block - ClamAV already passed
         logger.debug(f"maldet scan note for {file_path}: {result.stderr or result.stdout}")
-    
+
     logger.info(f"File scan passed: {file_path.name}")
 
 
-def scan_directory(dir_path: Path) -> List[str]:
+def scan_directory(dir_path: Path) -> list[str]:
     """Scan all files in a directory recursively.
-    
+
     Returns:
         List of error messages for any failed scans
     """
     errors = []
     for file_path in dir_path.rglob("*"):
+        # Skip symlinks to prevent directory traversal
+        if file_path.is_symlink():
+            continue
         if not file_path.is_file():
             continue
         try:

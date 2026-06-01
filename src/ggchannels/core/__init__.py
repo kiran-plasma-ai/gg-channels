@@ -1,5 +1,12 @@
 """ggchannels core - formatters and deduplication."""
 
+from gg_core import (
+    SessionError,
+    SessionExists,
+    list_sessions,
+    start_session,
+)
+from gg_core.cleaning import TOOL_INDICATORS
 from gg_core.core import (
     DEFAULT_AGENT,
     AgentState,
@@ -20,14 +27,9 @@ from gg_core.core import (
     send_keys,
     validate_project,
 )
-from gg_core import (
-    SessionError,
-    SessionExists,
-    list_sessions,
-    start_session,
-)
-from gg_core.cleaning import TOOL_INDICATORS
 
+from .file_scanner import ScanError, scan_directory, scan_file
+from .file_uploader import detect_created_files, format_file_list
 from .formatters import format_for_telegram, format_for_voice, format_status
 from .tmux import capture_tmux, get_project_path, send_to_tmux
 
@@ -69,17 +71,11 @@ __all__ = [
     # Deduplicator
     "Deduplicator",
     "get_dedup",
-]
-from .file_scanner import ScanError, scan_file, scan_directory
-
-__all__.extend([
+    # File scanner
     "ScanError",
-    "scan_file",
     "scan_directory",
-])
-from .file_uploader import detect_created_files, format_file_list
-
-__all__.extend([
+    "scan_file",
+    # File uploader
     "detect_created_files",
     "format_file_list",
-])
+]

@@ -12,16 +12,49 @@ STATUS_PATTERNS = [
     re.compile(r"ctrl-[a-z]:"),  # ctrl-j: newline | /feedback: send feedback
 ]
 
+# Placeholder values that should NOT be redacted
+_PLACEHOLDERS = {"none", "null", "not_set", "notset", "empty", "your_key_here",
+                 "changeme", "default", "example", "test", "dummy", "placeholder"}
+
+
+def _replace_unless_placeholder(match: re.Match[str]) -> str:
+    """Replace with REDACTED unless the value is a known placeholder."""
+    prefix = match.group(1)
+    value = match.group(2)
+    if value.lower() in _PLACEHOLDERS:
+        return match.group(0)  # Return original, no redaction
+    return f"{prefix}***REDACTED***"
+
+
 # Credential patterns to redact
 CREDENTIAL_PATTERNS = [
-    (re.compile(r"(api[_-]?key\s*[:=]\s*)[\w\-]{10,}"), r"\1***REDACTED***"),
-    (re.compile(r"(password\s*[:=]\s*)\S+"), r"\1***REDACTED***"),
-    (re.compile(r"(token\s*[:=]\s*)[\w\-]{10,}"), r"\1***REDACTED***"),
-    (re.compile(r"(secret\s*[:=]\s*)\S+"), r"\1***REDACTED***"),
-    (re.compile(r"(sk-[a-zA-Z0-9-]{10,})"), r"***REDACTED***"),
-    (re.compile(r"(pk-[a-zA-Z0-9-]{10,})"), r"***REDACTED***"),
-    (re.compile(r"(Bearer\s+)[\w\-]{10,}"), r"\1***REDACTED***"),
-    (re.compile(r"(-----BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY-----)"), r"***REDACTED***"),
+    # API keys / tokens (case-insensitive keyword match, skip placeholders)
+    (re.compile(r"(api[_-]?key\s*[:=]\s*)(?!\s*$)(\S{10,})", re.IGNORECASE), _replace_unless_placeholder),
+    (re.compile(r"(password\s*[:=]\s*)(?!\s*$)(\S+)", re.IGNORECASE), _replace_unless_placeholder),
+    (re.compile(r"(token\s*[:=]\s*)(?!\s*$)(\S{10,})", re.IGNORECASE), _replace_unless_placeholder),
+    (re.compile(r"(secret\s*[:=]\s*)(?!\s*$)(\S+)", re.IGNORECASE), _replace_unless_placeholder),
+    # OpenAI / Anthropic style keys with word boundary
+    (re.compile(r"\b(sk-[a-zA-Z0-9_-]{20,})\b"), r"***REDACTED***"),
+    (re.compile(r"\b(pk-[a-zA-Z0-9_-]{20,})\b"), r"***REDACTED***"),
+    # AWS keys
+    (re.compile(r"\b(AKIA[0-9A-Z]{16})\b"), r"***REDACTED***"),
+    (re.compile(r"\b(ASIA[0-9A-Z]{16})\b"), r"***REDACTED***"),
+    # AWS secret access keys (base64, 40 chars, preceded by context)
+    (re.compile(r"(aws[_-]?secret[_-]?access[_-]?key\s*[:=]\s*)([0-9a-zA-Z/+]{40})", re.IGNORECASE), r"\1***REDACTED***"),
+    # GitHub tokens
+    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{36,})\b"), r"***REDACTED***"),
+    # Slack tokens
+    (re.compile(r"\b(xox[baprs]-[0-9a-zA-Z-]+)\b"), r"***REDACTED***"),
+    # JWT tokens
+    (re.compile(r"\b(eyJ[0-9a-zA-Z_-]*\.[0-9a-zA-Z_-]*\.[0-9a-zA-Z_-]*)\b"), r"***REDACTED***"),
+    # Bearer / Basic auth
+    (re.compile(r"(Bearer\s+)(?!\s*$)([\w\-]{10,})", re.IGNORECASE), r"\1***REDACTED***"),
+    (re.compile(r"(Basic\s+)([A-Za-z0-9+/=]{10,})", re.IGNORECASE), r"\1***REDACTED***"),
+    # Private keys (headers only, since we process line-by-line)
+    (re.compile(r"(-----BEGIN [A-Z ]+ PRIVATE KEY-----)"), r"***REDACTED***"),
+    (re.compile(r"(-----END [A-Z ]+ PRIVATE KEY-----)"), r"***REDACTED***"),
+    (re.compile(r"(-----BEGIN [A-Z ]+ CERTIFICATE-----)"), r"***REDACTED***"),
+    (re.compile(r"(-----END [A-Z ]+ CERTIFICATE-----)"), r"***REDACTED***"),
 ]
 
 
@@ -29,6 +62,7 @@ def _redact_credentials(line: str) -> str:
     """Redact credentials from a line.
 
     Replaces API keys, passwords, tokens, and secrets with ***REDACTED***.
+    Skips common placeholder values.
     """
     for pattern, replacement in CREDENTIAL_PATTERNS:
         line = pattern.sub(replacement, line)
