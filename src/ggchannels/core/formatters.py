@@ -12,6 +12,28 @@ STATUS_PATTERNS = [
     re.compile(r"ctrl-[a-z]:"),  # ctrl-j: newline | /feedback: send feedback
 ]
 
+# Credential patterns to redact
+CREDENTIAL_PATTERNS = [
+    (re.compile(r"(api[_-]?key\s*[:=]\s*)[\w\-]{10,}"), r"\1***REDACTED***"),
+    (re.compile(r"(password\s*[:=]\s*)\S+"), r"\1***REDACTED***"),
+    (re.compile(r"(token\s*[:=]\s*)[\w\-]{10,}"), r"\1***REDACTED***"),
+    (re.compile(r"(secret\s*[:=]\s*)\S+"), r"\1***REDACTED***"),
+    (re.compile(r"(sk-[a-zA-Z0-9]{10,})"), r"***REDACTED***"),
+    (re.compile(r"(pk-[a-zA-Z0-9]{10,})"), r"***REDACTED***"),
+    (re.compile(r"(Bearer\s+)[\w\-]{10,}"), r"\1***REDACTED***"),
+    (re.compile(r"(-----BEGIN (RSA |OPENSSH |EC )?PRIVATE KEY-----)"), r"***REDACTED***"),
+]
+
+
+def _redact_credentials(line: str) -> str:
+    """Redact credentials from a line.
+
+    Replaces API keys, passwords, tokens, and secrets with ***REDACTED***.
+    """
+    for pattern, replacement in CREDENTIAL_PATTERNS:
+        line = pattern.sub(replacement, line)
+    return line
+
 
 def _should_filter_line(line: str) -> bool:
     """Check if a line should be filtered out.
@@ -45,7 +67,7 @@ def format_for_telegram(
         return ""
 
     filtered = [
-        line.strip()
+        _redact_credentials(line.strip())
         for line in lines
         if line.strip() and not _should_filter_line(line)
     ]
@@ -77,7 +99,7 @@ def format_for_voice(
         return ""
 
     filtered = [
-        line.strip()
+        _redact_credentials(line.strip())
         for line in lines
         if line.strip() and not _should_filter_line(line)
     ]

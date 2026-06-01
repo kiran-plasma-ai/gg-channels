@@ -531,6 +531,18 @@ class TelegramAdapter:
             if file_key in chat.files_sent:
                 continue  # Already sent this file
 
+            # SECURITY: Scan file before sending to Telegram
+            try:
+                scan_file(file_path)
+            except ScanError as e:
+                logger.warning(f"Blocked malicious file from agent: {file_path} - {e}")
+                await self.bot.send_message(  # type: ignore[union-attr]
+                    chat_id=chat_id,
+                    text=f"🛡️ Blocked file from agent: {file_path.name}\n\nReason: {e}",
+                )
+                chat.files_sent.add(file_key)  # Mark as handled so we don't retry
+                continue
+
             # Check file size (Telegram limit is 50MB for bots)
             size = file_path.stat().st_size
             if size > 50 * 1024 * 1024:
@@ -554,6 +566,7 @@ class TelegramAdapter:
                 chat.last_message = time.time()
             except Exception as e:
                 logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
+
 
     def _send_to_tmux(self, project: str, message: str) -> bool:
         """Send message to tmux session."""
