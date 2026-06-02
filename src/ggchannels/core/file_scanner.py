@@ -105,13 +105,13 @@ def scan_file(file_path: Path) -> None:
     logger.info(f"File scan passed: {file_path.name}")
 
 
-def scan_directory(dir_path: Path) -> list[str]:
+def scan_directory(dir_path: Path) -> list[tuple[Path, str]]:
     """Scan all files in a directory recursively.
 
     Returns:
-        List of error messages for any failed scans
+        List of (file_path, error_message) tuples for any failed scans
     """
-    errors = []
+    errors: list[tuple[Path, str]] = []
     for file_path in dir_path.rglob("*"):
         # Skip symlinks to prevent directory traversal
         if file_path.is_symlink():
@@ -121,5 +121,5 @@ def scan_directory(dir_path: Path) -> list[str]:
         try:
             scan_file(file_path)
         except ScanError as e:
-            errors.append(f"{file_path.name}: {e}")
+            errors.append((file_path, str(e)))
     return errors

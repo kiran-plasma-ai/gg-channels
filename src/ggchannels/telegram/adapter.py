@@ -171,6 +171,10 @@ def _check_single_instance(token: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+# Max files to track per chat to prevent unbounded memory growth
+_MAX_FILES_SENT = 100
+
+
 @dataclass
 class ChatState:
     """State for a single Telegram chat."""
@@ -189,6 +193,13 @@ class ChatState:
     errors_seen: int = field(default=0)
     # Track files already sent to avoid duplicates
     files_sent: set[str] = field(default_factory=set)
+
+    def mark_file_sent(self, file_key: str) -> None:
+        """Mark a file as sent, with automatic cleanup if set grows too large."""
+        if len(self.files_sent) >= _MAX_FILES_SENT:
+            # Clear half the set to make room (arbitrary eviction)
+            self.files_sent = set(list(self.files_sent)[_MAX_FILES_SENT // 2:])
+        self.files_sent.add(file_key)
 
 
 # ---------------------------------------------------------------------------
@@ -578,7 +589,7 @@ class TelegramAdapter:
                     chat_id=chat_id,
                     text=f"🛡️ Blocked file from agent: {file_path.name}\n\nReason: {e}",
                 )
-                chat.files_sent.add(file_key)  # Mark as handled so we don't retry
+                chat.mark_file_sent(file_key)  # Mark as handled so we don't retry
                 continue
 
             # Check file size (Telegram limit is 50MB for bots)
@@ -586,7 +597,7 @@ class TelegramAdapter:
                 size = file_path.stat().st_size
             except OSError:
                 logger.warning(f"File disappeared before sending: {file_path}")
-                chat.files_sent.add(file_key)
+                chat.mark_file_sent(file_key)
                 continue
             if size > 50 * 1024 * 1024:
                 logger.warning(f"File too large to send: {file_path} ({size} bytes)")
@@ -594,7 +605,7 @@ class TelegramAdapter:
                     chat_id=chat_id,
                     text=f"📎 Generated file (too large to send): {file_path.name} ({size / 1024 / 1024:.1f} MB)",
                 )
-                chat.files_sent.add(file_key)
+                chat.mark_file_sent(file_key)
                 continue
 
             try:
@@ -605,11 +616,11 @@ class TelegramAdapter:
                         document=f,
                         caption=f"📎 {file_path.name}",
                     )
-                chat.files_sent.add(file_key)
+                chat.mark_file_sent(file_key)
                 chat.last_message = time.time()
             except FileNotFoundError:
                 logger.warning(f"File disappeared before sending: {file_path}")
-                chat.files_sent.add(file_key)
+                chat.mark_file_sent(file_key)
             except Exception as e:
                 logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
 

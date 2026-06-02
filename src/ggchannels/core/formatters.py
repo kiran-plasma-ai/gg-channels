@@ -41,6 +41,12 @@ CREDENTIAL_PATTERNS = [
     (re.compile(r"\b(ASIA[0-9A-Z]{16})\b"), r"***REDACTED***"),
     # AWS secret access keys (base64, 40 chars, preceded by context)
     (re.compile(r"(aws[_-]?secret[_-]?access[_-]?key\s*[:=]\s*)([0-9a-zA-Z/+]{40})", re.IGNORECASE), r"\1***REDACTED***"),
+    # Google API keys
+    (re.compile(r"\b(AIza[0-9A-Za-z_-]{35})\b"), r"***REDACTED***"),
+    # Stripe keys
+    (re.compile(r"\b((sk|pk)_(live|test)_[0-9a-zA-Z]{24,})\b"), r"***REDACTED***"),
+    # Database connection strings
+    (re.compile(r"((?:postgres(?:ql)?|mysql|mongodb|redis)://[^\s\"]+)", re.IGNORECASE), r"***REDACTED***"),
     # GitHub tokens
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{36,})\b"), r"***REDACTED***"),
     # Slack tokens
