@@ -495,12 +495,23 @@ class TelegramAdapter:
                 new_cleaned.append(line)
         cleaned = new_cleaned
 
+        # If agent is idle and there's nothing new to send, clear waiting state
+        # so the typing indicator stops instead of being stuck for 30s
+        if not agent_working and chat.waiting_since is not None and not cleaned:
+            logger.debug(f"Chat {chat_id}: agent idle, no new output, clearing waiting state")
+            chat.waiting_since = None
+            return
+
         if not cleaned:
             return
 
         text = format_for_telegram(cleaned)
 
         if not text:
+            # Same fix: if formatted output is empty and agent is idle, stop typing
+            if not agent_working and chat.waiting_since is not None:
+                logger.debug(f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state")
+                chat.waiting_since = None
             return
 
         # Rate limiting: prevent spam and Telegram rate-limit blocks
@@ -523,6 +534,9 @@ class TelegramAdapter:
         except Exception as e:
             logger.error(f"Failed to send to {chat_id}: {e}")
             chat.errors_seen += 1
+            # Clear waiting state on send failure to prevent stuck typing indicator
+            if not agent_working:
+                chat.waiting_since = None
 
     async def _send_files_if_any(
         self, chat_id: int, chat: ChatState, lines: list[str]
