@@ -327,10 +327,12 @@ class TelegramAdapter:
 
         # Register handlers
         self.app.add_handler(CommandHandler("start", self._handle_start))
+        self.app.add_handler(CommandHandler("help", self._handle_help))
         self.app.add_handler(CommandHandler("project", self._handle_project))
         self.app.add_handler(CommandHandler("switch", self._handle_switch))
         self.app.add_handler(CommandHandler("projects", self._handle_projects))
         self.app.add_handler(CommandHandler("status", self._handle_status))
+        # Legacy alias: /connect does the same as /switch
         self.app.add_handler(CommandHandler("connect", self._handle_connect))
         self.app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
@@ -347,6 +349,9 @@ class TelegramAdapter:
 
         try:
             await self.app.initialize()
+            # Manually call post_init since we don't use run_polling()
+            if self.app.post_init:
+                await self.app.post_init(self.app)
             await self.app.start()
             await self.app.updater.start_polling()  # type: ignore[union-attr]
         except Conflict as e:
@@ -380,12 +385,16 @@ class TelegramAdapter:
         commands = [
             BotCommand("start", "Start the bot"),
             BotCommand("project", "Show current project"),
-            BotCommand("switch", "Switch to project (starts if needed)"),
-            BotCommand("connect", "Connect to project (starts if needed)"),
+            BotCommand("switch", "Switch or start a project"),
             BotCommand("projects", "List running projects"),
             BotCommand("status", "Show bot status"),
+            BotCommand("help", "Show available commands"),
         ]
-        await application.bot.set_my_commands(commands)
+        try:
+            await application.bot.set_my_commands(commands)
+            logger.info("Telegram bot commands registered")
+        except Exception as e:
+            logger.warning(f"Failed to set bot commands: {e}")
 
     async def stop(self) -> None:
         """Stop the bot."""
@@ -671,23 +680,35 @@ class TelegramAdapter:
             f"Current project: `{project}`\n\n"
             f"Commands:\n"
             f"/project - Show current project\n"
-            f"/switch `<name>` - Switch to project (starts if needed)\n"
-            f"/connect `<name>` - Connect to project (starts if needed)\n"
+            f"/switch `<name>` - Switch to or start a project\n"
             f"/projects - List running projects\n"
-            f"/status - Show bot status\n\n"
+            f"/status - Show bot status\n"
+            f"/help - Show this help\n\n"
             f"Send messages or upload files to interact with the AI agent.",
             parse_mode="Markdown",
         )
 
-    async def _handle_project(self, update: Update, context: CallbackContext) -> None:
-        """Handle /project command."""
+    async def _handle_help(self, update: Update, context: CallbackContext) -> None:
+        """Handle /help command."""
         assert update.effective_chat is not None
         chat_id = update.effective_chat.id
         project = self.get_chat(chat_id).project
         assert update.message is not None
 
         await update.message.reply_text(
-            f"Current project: `{project}`\nUse `/switch <project>` to change.",
+            f"🤖 *GitGantt Bot Help*\n\n"
+            f"Current project: `{project}`\n\n"
+            f"*Commands:*\n"
+            f"`/start` - Start the bot\n"
+            f"`/project` - Show current project\n"
+            f"`/switch <name>` - Switch to or start a project\n"
+            f"`/projects` - List running projects\n"
+            f"`/status` - Show bot status\n"
+            f"`/help` - Show this help\n\n"
+            f"*Tips:*\n"
+            f"• Send messages to chat with the AI agent\n"
+            f"• Upload files (docs, images) to share with the agent\n"
+            f"• Use `/switch <project>` to work on different projects",
             parse_mode="Markdown",
         )
 
