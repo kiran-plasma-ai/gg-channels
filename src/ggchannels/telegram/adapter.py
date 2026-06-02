@@ -527,6 +527,9 @@ class TelegramAdapter:
         now = time.time()
         if now - chat.last_message < 2:
             logger.debug(f"Rate limited chat {chat_id}: skipping message")
+            # Clear waiting state if agent is idle so typing doesn't get stuck
+            if not agent_working and chat.waiting_since is not None:
+                chat.waiting_since = None
             return
 
         try:
