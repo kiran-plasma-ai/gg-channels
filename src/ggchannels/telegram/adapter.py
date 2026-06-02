@@ -688,6 +688,18 @@ class TelegramAdapter:
             parse_mode="Markdown",
         )
 
+    async def _handle_project(self, update: Update, context: CallbackContext) -> None:
+        """Handle /project command."""
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        project = self.get_chat(chat_id).project
+        assert update.message is not None
+
+        await update.message.reply_text(
+            f"Current project: `{project}`\nUse `/switch <project>` to change.",
+            parse_mode="Markdown",
+        )
+
     async def _handle_help(self, update: Update, context: CallbackContext) -> None:
         """Handle /help command."""
         assert update.effective_chat is not None
