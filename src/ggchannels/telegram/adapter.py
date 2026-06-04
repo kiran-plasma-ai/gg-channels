@@ -457,6 +457,41 @@ class TelegramAdapter:
                 logger.error(f"Poll error for chat {chat_id}: {e}")
                 self.chats[chat_id].errors_seen += 1
 
+    @staticmethod
+    def _is_agent_actually_idle(lines: list[str]) -> bool:
+        """Check if the agent is truly idle by looking at the last line.
+
+        gg-core's detect_state_from_lines scans the last 25 lines for spinners
+        and tool calls, which can return WORKING for stale output. This function
+        checks the last few lines for idle indicators that override that.
+
+        Idle indicators:
+        - <choice>STOP</choice> — agent explicitly stopped
+        - Shell prompt at end — agent at prompt waiting for input
+        """
+        if not lines:
+            return False
+
+        # Check last 3 non-empty lines
+        recent = [line for line in lines[-3:] if line.strip()]
+        if not recent:
+            return False
+
+        last_line = recent[-1]
+
+        # Agent explicitly stopped
+        if "<choice>STOP</choice>" in last_line:
+            return True
+
+        # Agent explicitly waiting for user input
+        if "<choice>" in last_line and "WAIT" in last_line:
+            return True
+
+        # Shell prompt indicators at end of last line
+        prompt_markers = ("$", "#", ">", "%", "λ")
+        stripped = last_line.rstrip()
+        return bool(stripped.endswith(prompt_markers))
+
     async def _poll_chat(self, chat_id: int) -> None:
         """Poll tmux for a single chat and send new responses.
 
@@ -477,6 +512,12 @@ class TelegramAdapter:
         # Detect agent state for typing indicator and error handling
         agent_state = detect_state_from_lines(full_lines)
         agent_working = agent_state.name == "WORKING"
+
+        # Override: if the last line shows the agent is actually idle,
+        # don't trust stale spinner/tool-call detection in the window above
+        if agent_working and self._is_agent_actually_idle(full_lines):
+            logger.debug(f"Chat {chat_id}: overriding WORKING -> IDLE (last line is idle)")
+            agent_working = False
 
         # Show typing indicator when: user waiting (Telegram input) OR agent is working (any input source)
         if (chat.waiting_since or agent_working) and time.time() - chat.last_typing > 4:
