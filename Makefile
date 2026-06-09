@@ -1,4 +1,4 @@
-.PHONY: all install start stop restart status logs-telegram logs-voice config deploy verify quality test lint typecheck clean rollback
+.PHONY: all help install start stop restart status logs-telegram logs-voice logs-docent config deploy deploy-local verify quality test lint typecheck clean rollback
 
 SHELL := /bin/bash
 .SHELLFLAGS := -euo pipefail -c
@@ -23,9 +23,11 @@ help:
 	@echo "  status        Show service status"
 	@echo "  logs-telegram Follow telegram logs"
 	@echo "  logs-voice    Follow voice logs"
+	@echo "  logs-docent   Follow docent logs"
 	@echo ""
 	@echo "Deploy targets:"
 	@echo "  deploy        Quality gate + sync to gateway + reinstall + restart"
+	@echo "  deploy-local  Reinstall locally from source"
 	@echo "  verify        Verify gateway installation and service status"
 	@echo "  rollback      Stop services (use after failed deploy)"
 
@@ -33,6 +35,7 @@ HOME_DIR := $(HOME)
 INSTALL_DIR := $(HOME)/gg-channels
 SYSTEMD_DIR := $(HOME)/.config/systemd/user
 
+# Gateway settings
 GATEWAY_HOST := gateway
 GATEWAY_DIR := $(GATEWAY_HOME)/gg-channels
 GATEWAY_CORE := $(GATEWAY_HOME)/gg-core
@@ -40,8 +43,13 @@ GATEWAY_CORE_VENV := $(GATEWAY_HOME)/gg-core/.venv
 GATEWAY_CORE_PYTHON := $(GATEWAY_CORE_VENV)/bin/python3
 GATEWAY_VENV := $(GATEWAY_HOME)/gg-channels/.venv
 GATEWAY_PYTHON := $(GATEWAY_VENV)/bin/python3
+GATEWAY_SSH := ssh -i $(HOME)/.ssh/node $(GATEWAY_HOST)
 
-SYNC_EXCLUDES := --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' --exclude='*.log' --exclude='tasks' --exclude='docs' --exclude='config/'
+# Files to sync (everything except build artifacts and secrets)
+SYNC_EXCLUDES := --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' --exclude='*.log' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' --exclude='dist'
+SYNC_SRC := ./src/ ./systemd/ ./scripts/ ./pyproject.toml ./uv.lock ./README.md ./AGENTS.md ./REGISTRY.md ./CONTINUATION.md
+SYNC_TESTS := ./tests/
+SYNC_CONFIG := ./config/
 
 all: install
 
@@ -60,15 +68,21 @@ quality: lint typecheck test
 clean:
 	@cd $(INSTALL_DIR) && find . -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	@cd $(INSTALL_DIR) && find . -name "*.pyc" -delete 2>/dev/null || true
+	@cd $(INSTALL_DIR) && rm -rf dist/ .pytest_cache .mypy_cache .ruff_cache 2>/dev/null || true
 
 debug:
 	@echo "Usage: make debug project=gg-manager lines=50"
 	@uv run python scripts/debug_pipeline.py $(project) $(lines)
 
+# -----------------------------------------------------------------------------
+# Local installation
+# -----------------------------------------------------------------------------
+
 install:
 	@echo "Installing gg-channels..."
 	@mkdir -p $(SYSTEMD_DIR)
-	@cp $(INSTALL_DIR)/systemd/user/*.service $(SYSTEMD_DIR)/
+	@cp $(INSTALL_DIR)/systemd/user/*.service $(SYSTEMD_DIR)/ 2>/dev/null || true
+	@cp -r $(INSTALL_DIR)/systemd/user/*.service.d $(SYSTEMD_DIR)/ 2>/dev/null || true
 	@systemctl --user daemon-reload
 	@echo "Installed gg-channels systemd services"
 	@echo ""
@@ -101,6 +115,9 @@ logs-telegram:
 logs-voice:
 	@journalctl --user -u gg-voice -f
 
+logs-docent:
+	@journalctl --user -u gg-telegram-docent -f
+
 config:
 	@if [ ! -f $(INSTALL_DIR)/config/.env ]; then \
 		cp $(INSTALL_DIR)/config/.env.example $(INSTALL_DIR)/config/.env; \
@@ -110,55 +127,77 @@ config:
 		echo "Config exists at $(INSTALL_DIR)/config/.env"; \
 	fi
 
+# -----------------------------------------------------------------------------
+# Local deploy — reinstall from source
+# -----------------------------------------------------------------------------
+
+deploy-local:
+	@echo "=== Reinstalling gg-channels locally ==="
+	@uv sync --reinstall-package gg-core 2>&1 | tail -3
+	@echo "=== Local reinstall complete ==="
+
+# -----------------------------------------------------------------------------
+# Deploy to gateway
+# -----------------------------------------------------------------------------
+
 deploy: quality
 	@echo ""
 	@echo "=== Deploying gg-channels to gateway ==="
-	@echo "(see gg-supervisor/docs/deployment-workflow.md for full pipeline)"
 	@echo ""
-	@echo "[1/7] Checking gateway..."
-	@ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no $(GATEWAY_HOST) 'echo ok' || { echo "ERROR: Cannot reach gateway"; exit 1; }
+	@echo "[1/8] Checking gateway..."
+	@$(GATEWAY_SSH) 'echo ok' || { echo "ERROR: Cannot reach gateway"; exit 1; }
 	@echo ""
-	@echo "[2/7] Verifying gg-core on gateway..."
-	@ssh $(GATEWAY_HOST) '$(GATEWAY_CORE_PYTHON) -c "import gg_core; print(\"  gg-core:\", gg_core.__version__)"'
+	@echo "[2/8] Verifying gg-core on gateway..."
+	@$(GATEWAY_SSH) '$(GATEWAY_CORE_PYTHON) -c "import gg_core; print(\"  gg-core:\", gg_core.__version__)"'
 	@echo ""
-	@echo "[3/7] Syncing to gateway..."
+	@echo "[3/8] Syncing source to gateway..."
 	@rsync -avz --delete $(SYNC_EXCLUDES) \
-		$(INSTALL_DIR)/ $(GATEWAY_HOST):$(GATEWAY_DIR)/
+		$(SYNC_SRC) \
+		$(GATEWAY_HOST):$(GATEWAY_DIR)/
+	@rsync -avz --delete $(SYNC_EXCLUDES) \
+		$(SYNC_TESTS) \
+		$(GATEWAY_HOST):$(GATEWAY_DIR)/
+	@rsync -avz --delete $(SYNC_EXCLUDES) \
+		$(SYNC_CONFIG) \
+		$(GATEWAY_HOST):$(GATEWAY_DIR)/
 	@echo ""
-	@echo "[4/7] Cleaning pycache..."
-	@ssh $(GATEWAY_HOST) 'find $(GATEWAY_DIR) -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true'
+	@echo "[4/8] Cleaning pycache on gateway..."
+	@$(GATEWAY_SSH) 'find $(GATEWAY_DIR) -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true'
+	@$(GATEWAY_SSH) 'find $(GATEWAY_DIR) -name "*.pyc" -delete 2>/dev/null || true'
 	@echo ""
-	@echo "[5/7] Ensuring gg-channels venv exists..."
-	@ssh $(GATEWAY_HOST) 'test -d "$(GATEWAY_VENV)" || uv venv $(GATEWAY_VENV) --python 3.13'
-	@ssh $(GATEWAY_HOST) 'test -f "$(GATEWAY_VENV)/bin/pip" || $(GATEWAY_PYTHON) -m ensurepip'
+	@echo "[5/8] Ensuring gg-channels venv exists..."
+	@$(GATEWAY_SSH) 'test -d "$(GATEWAY_VENV)" || uv venv $(GATEWAY_VENV) --python 3.13'
 	@echo ""
-	@echo "[6/7] Installing gg-channels on gateway..."
-	@ssh $(GATEWAY_HOST) 'cd $(GATEWAY_DIR) && uv pip install --python $(GATEWAY_PYTHON) --force-reinstall --no-deps -e "$(GATEWAY_CORE)" 2>&1 | tail -5'
-	@ssh $(GATEWAY_HOST) 'cd $(GATEWAY_DIR) && uv sync --python $(GATEWAY_PYTHON) 2>&1 | tail -5'
+	@echo "[6/8] Reinstalling gg-channels on gateway..."
+	@$(GATEWAY_SSH) 'cd $(GATEWAY_DIR) && uv sync --reinstall-package gg-core 2>&1 | tail -5'
 	@echo ""
-	@echo "[7/7] Restarting services..."
-	@ssh $(GATEWAY_HOST) 'systemctl --user daemon-reload 2>/dev/null'
-	@ssh $(GATEWAY_HOST) 'systemctl --user reset-failed gg-telegram gg-voice 2>/dev/null; systemctl --user restart gg-telegram gg-voice'
+	@echo "[7/8] Installing systemd services on gateway..."
+	@$(GATEWAY_SSH) 'mkdir -p ~/.config/systemd/user && cp $(GATEWAY_DIR)/systemd/user/*.service ~/.config/systemd/user/ 2>/dev/null || true && cp -r $(GATEWAY_DIR)/systemd/user/*.service.d ~/.config/systemd/user/ 2>/dev/null || true && systemctl --user daemon-reload'
+	@echo ""
+	@echo "[8/8] Restarting services..."
+	@$(GATEWAY_SSH) 'systemctl --user reset-failed gg-telegram gg-voice gg-telegram-docent 2>/dev/null; systemctl --user restart gg-telegram gg-voice gg-telegram-docent'
 	@sleep 2
 	@echo ""
 	@echo "=== Service status ==="
-	@ssh $(GATEWAY_HOST) 'systemctl --user status gg-telegram --no-pager 2>/dev/null | head -8 || echo "telegram: not running"'
+	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram --no-pager 2>/dev/null | head -8 || echo "telegram: not running"'
+	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram-docent --no-pager 2>/dev/null | head -8 || echo "docent: not running"'
 	@echo ""
 	@echo "=== gg-channels deploy complete ==="
 
 verify:
 	@echo "Verifying gg-channels on gateway..."
-	@ssh $(GATEWAY_HOST) '$(GATEWAY_CORE_PYTHON) -c "import gg_core; print(\"  gg-core:\", gg_core.__version__)"'
-	@ssh $(GATEWAY_HOST) '$(GATEWAY_PYTHON) -c "from ggchannels.core import Deduplicator; print(\"  Deduplicator: ok\")"' 2>&1
+	@$(GATEWAY_SSH) '$(GATEWAY_CORE_PYTHON) -c "import gg_core; print(\"  gg-core:\", gg_core.__version__)"'
+	@$(GATEWAY_SSH) '$(GATEWAY_PYTHON) -c "from ggchannels.core import Deduplicator; print(\"  Deduplicator: ok\")"' 2>&1
 	@echo ""
 	@echo "=== Service status ==="
-	@ssh $(GATEWAY_HOST) 'systemctl --user status gg-telegram --no-pager 2>/dev/null | head -8 || echo "telegram: not running"'
-	@ssh $(GATEWAY_HOST) 'systemctl --user status gg-voice --no-pager 2>/dev/null | head -8 || echo "voice: not running"'
+	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram --no-pager 2>/dev/null | head -8 || echo "telegram: not running"'
+	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram-docent --no-pager 2>/dev/null | head -8 || echo "docent: not running"'
+	@$(GATEWAY_SSH) 'systemctl --user status gg-voice --no-pager 2>/dev/null | head -8 || echo "voice: not running"'
 	@echo ""
 	@echo "=== Recent logs ==="
-	@ssh $(GATEWAY_HOST) 'journalctl --user -u gg-telegram --since "2 minutes ago" --no-pager 2>/dev/null | tail -5' || true
+	@$(GATEWAY_SSH) 'journalctl --user -u gg-telegram --since "2 minutes ago" --no-pager 2>/dev/null | tail -5' || true
 
 rollback:
-	@echo "Stopping gg-channels services..."
-	@ssh $(GATEWAY_HOST) 'systemctl --user stop gg-telegram gg-voice 2>/dev/null; echo "Stopped" || echo "Not running"'
+	@echo "Stopping gg-channels services on gateway..."
+	@$(GATEWAY_SSH) 'systemctl --user stop gg-telegram gg-voice gg-telegram-docent 2>/dev/null; echo "Stopped" || echo "Not running"'
 	@echo "To redeploy: make deploy"

@@ -1208,6 +1208,14 @@ class TelegramAdapter:
         photo = update.message.photo[-1]
         file_name = f"photo_{int(time.time())}_{photo.file_unique_id}.jpg"
 
+        # Telegram bot API limit is 20 MB
+        max_size = 20 * 1024 * 1024
+        if photo.file_size and photo.file_size > max_size:
+            await update.message.reply_text(
+                f"❌ Photo too large ({photo.file_size / 1024 / 1024:.1f} MB). Max 20 MB."
+            )
+            return
+
         project_path = get_project_path(project)
         if project_path is None:
             await update.message.reply_text(
