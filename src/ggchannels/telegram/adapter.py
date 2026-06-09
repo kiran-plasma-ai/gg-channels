@@ -36,10 +36,12 @@ from ggchannels.core import (
     SessionExists,
     capture_tmux,
     detect_created_files,
+    detect_state,
     detect_state_from_lines,
     extract_since_last_input,
     format_for_telegram,
     get_dedup,
+    get_latest_response,
     get_project_path,
     infer_agent,
     is_idle_from_lines,
@@ -263,10 +265,19 @@ class TelegramAdapter:
                 project=self.default_project,
                 agent=infer_agent(self.default_project),
             )
-            current_lines = capture_tmux(self.default_project, lines=500)
-            cleaned = extract_since_last_input(
-                current_lines, agent=infer_agent(self.default_project)
-            )
+            # Seed dedup with current response to avoid re-sending on connect.
+            # Use get_latest_response for wire-aware dedup seeding (kimi-code)
+            # so the dedup hashes match what the poll loop will produce.
+            try:
+                cleaned = get_latest_response(
+                    self.default_project, agent=infer_agent(self.default_project)
+                )
+            except Exception:
+                # Fallback to tmux extraction for non-kimi agents
+                current_lines = capture_tmux(self.default_project, lines=500)
+                cleaned = extract_since_last_input(
+                    current_lines, agent=infer_agent(self.default_project)
+                )
             for line in cleaned:
                 get_dedup().check_and_add(self.default_project, line)
         return self.chats[chat_id]
@@ -316,10 +327,13 @@ class TelegramAdapter:
             # Continue anyway - session start may still work
 
         # Start the session (runs systemd/tmux commands, must use executor)
+        # yolo=True: auto-approve tool calls since there's no interactive terminal
         agent = infer_agent(project)
         try:
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, start_session, project, agent)
+            await loop.run_in_executor(
+                None, lambda: start_session(project, agent, yolo=True)
+            )
             return True, None
         except SessionExists:
             return False, None
@@ -534,7 +548,13 @@ class TelegramAdapter:
         full_lines = capture_tmux(chat.project, lines=1000)
 
         # Detect agent state for typing indicator and error handling
-        agent_state = detect_state_from_lines(full_lines)
+        # Use detect_state(project) which uses wire.jsonl for kimi-code sessions
+        # for accurate state detection instead of stale tmux pane text
+        try:
+            agent_state = detect_state(chat.project)
+        except Exception:
+            # Fallback to tmux-based detection if wire read fails
+            agent_state = detect_state_from_lines(full_lines)
         agent_working = agent_state.name == "WORKING"
 
         # Override: if the last line shows the agent is actually idle,
@@ -590,7 +610,13 @@ class TelegramAdapter:
         if not agent_working and chat.waiting_since is None:
             return
 
-        cleaned = extract_since_last_input(full_lines, agent=chat.agent)
+        # Use get_latest_response for wire.jsonl-aware extraction (kimi-code)
+        # Falls back to tmux capture + cleaning for other agents
+        try:
+            cleaned = get_latest_response(chat.project, agent=chat.agent)
+        except Exception:
+            # Fallback to legacy tmux extraction
+            cleaned = extract_since_last_input(full_lines, agent=chat.agent)
         dedup = get_dedup()
         new_cleaned = []
         for line in cleaned:

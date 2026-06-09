@@ -50,6 +50,17 @@ class TestSwitchBehavior:
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
             ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
+            patch(
+                "ggchannels.telegram.adapter.start_session", return_value=None
+            ),
+            patch(
+                "ggchannels.telegram.adapter.get_latest_response",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.detect_state",
+                return_value=MagicMock(name="IDLE"),
+            ),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
 
@@ -82,10 +93,12 @@ class TestSwitchBehavior:
     def test_get_chat_seeds_dedup_with_existing_pane_content(self, fresh_adapter):
         """get_chat seeds dedup with existing pane so it's not re-sent."""
         adapter, mocks = fresh_adapter
-        mocks["capture_tmux"].return_value = ["existing1", "existing2"]
-        mocks["extract_since_last_input"].return_value = ["existing1", "existing2"]
-
-        adapter.get_chat(123)
+        # get_latest_response is now used for dedup seeding (wire-aware)
+        with patch(
+            "ggchannels.telegram.adapter.get_latest_response",
+            return_value=["existing1", "existing2"],
+        ):
+            adapter.get_chat(123)
 
         assert mocks["dedup"].check_and_add.call_count == 2
         calls = mocks["dedup"].check_and_add.call_args_list
@@ -258,6 +271,21 @@ class TestDedupPerProject:
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
             ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
+            patch(
+                "ggchannels.telegram.adapter.start_session", return_value=None
+            ),
+            patch(
+                "ggchannels.telegram.adapter.get_latest_response",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.detect_state",
+                return_value=MagicMock(name="IDLE"),
+            ),
+            patch(
+                "ggchannels.telegram.adapter.get_latest_response",
+                return_value=[],
+            ) as get_latest,
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
 
@@ -271,11 +299,11 @@ class TestDedupPerProject:
                 cold_start_delay=0.0,
                 poll_interval=999,
             )
-            yield adapter, mock_dedup, capture, extract, fmt
+            yield adapter, mock_dedup, capture, extract, fmt, get_latest
 
     def test_dedup_keys_match_project_name(self, adapter_with_dedup):
         """Dedup uses project name as session key."""
-        adapter, mock_dedup, _, _, _ = adapter_with_dedup
+        adapter, mock_dedup, _, _, _, _ = adapter_with_dedup
 
         adapter.get_chat(123)
         calls = mock_dedup.check_and_add.call_args_list
@@ -287,7 +315,7 @@ class TestDedupPerProject:
     @pytest.mark.asyncio
     async def test_poll_chat_uses_chat_project_dedup_key(self, adapter_with_dedup):
         """_poll_chat calls dedup with chat.project, not default project."""
-        adapter, mock_dedup, capture, extract, fmt = adapter_with_dedup
+        adapter, mock_dedup, capture, extract, fmt, get_latest = adapter_with_dedup
 
         adapter.get_chat(123)  # project = gg-voice
         mock_dedup.check_and_add.reset_mock()
@@ -296,6 +324,7 @@ class TestDedupPerProject:
         adapter.set_chat_project(123, "gg-manager")
 
         capture.return_value = ["new response"]
+        get_latest.return_value = ["new response"]
         extract.return_value = ["new response"]
         fmt.return_value = "new response"
 
@@ -318,7 +347,7 @@ class TestDedupPerProject:
         was shared incorrectly, gg-manager content might be filtered out.
         This test verifies the dedup key switch works correctly.
         """
-        adapter, mock_dedup, capture, extract, fmt = adapter_with_dedup
+        adapter, mock_dedup, capture, extract, fmt, get_latest = adapter_with_dedup
 
         # Simulate starting with gg-voice (seeds dedup)
         adapter.get_chat(123)  # dedup seeded for gg-voice
@@ -329,6 +358,7 @@ class TestDedupPerProject:
 
         # Agent responds in gg-manager
         capture.return_value = ["agent: working on task"]
+        get_latest.return_value = ["agent: working on task"]
         extract.return_value = ["agent: working on task"]
         fmt.return_value = "agent: working on task"
         mock_dedup.check_and_add.return_value = True  # First time seen
