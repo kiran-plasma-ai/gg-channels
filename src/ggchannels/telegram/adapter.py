@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import json
 import logging
 import os
 import signal
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -106,7 +108,6 @@ async def _health_handler(
             await writer.wait_closed()
 
 
-
 async def _start_health_server() -> asyncio.Server:
     """Start the TCP health server."""
     server = await asyncio.start_server(_health_handler, "0.0.0.0", HEALTH_PORT)
@@ -126,7 +127,8 @@ def _acquire_lock(token: str) -> Path | None:
     """
     lock_dir = Path.home() / ".cache" / "gg-channels"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_file = lock_dir / f"telegram-bot-{hash(token) % 10000}.lock"
+    token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+    lock_file = lock_dir / f"telegram-bot-{token_hash}.lock"
 
     try:
         fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -174,6 +176,9 @@ def _check_single_instance(token: str) -> bool:
 # Max files to track per chat to prevent unbounded memory growth
 _MAX_FILES_SENT = 100
 
+# Max duration to show typing indicator (safety timeout to prevent stuck typing)
+_MAX_TYPING_DURATION = 120
+
 
 @dataclass
 class ChatState:
@@ -191,15 +196,17 @@ class ChatState:
     # Operational metrics
     messages_sent: int = field(default=0)
     errors_seen: int = field(default=0)
-    # Track files already sent to avoid duplicates
-    files_sent: set[str] = field(default_factory=set)
+    # Track files already sent to avoid duplicates (bounded FIFO)
+    files_sent: deque[str] = field(
+        default_factory=lambda: deque(maxlen=_MAX_FILES_SENT)
+    )
+    # When typing indicator was first shown for current session (used for timeout)
+    typing_start: float | None = None
 
     def mark_file_sent(self, file_key: str) -> None:
-        """Mark a file as sent, with automatic cleanup if set grows too large."""
-        if len(self.files_sent) >= _MAX_FILES_SENT:
-            # Clear half the set to make room (arbitrary eviction)
-            self.files_sent = set(list(self.files_sent)[_MAX_FILES_SENT // 2:])
-        self.files_sent.add(file_key)
+        """Mark a file as sent, with automatic eviction via bounded deque."""
+        if file_key not in self.files_sent:
+            self.files_sent.append(file_key)
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +302,12 @@ class TelegramAdapter:
             # Fall through to start attempt
 
         # Create project directory so the agent works there, not in ~
-        project_dir = Path.home() / project
+        project_dir = (Path.home() / project).resolve()
+        try:
+            project_dir.relative_to(Path.home().resolve())
+        except ValueError:
+            logger.error(f"Invalid project path (traversal attempt): {project_dir}")
+            return False, "Invalid project name"
         try:
             project_dir.mkdir(parents=True, exist_ok=True)
             logger.info(f"Project directory ready: {project_dir}")
@@ -343,6 +355,7 @@ class TelegramAdapter:
         self.app.add_handler(CommandHandler("switch", self._handle_switch))
         self.app.add_handler(CommandHandler("projects", self._handle_projects))
         self.app.add_handler(CommandHandler("status", self._handle_status))
+        self.app.add_handler(CommandHandler("files", self._handle_files))
         # Legacy alias: /connect does the same as /switch
         self.app.add_handler(CommandHandler("connect", self._handle_connect))
         self.app.add_handler(
@@ -351,9 +364,7 @@ class TelegramAdapter:
         self.app.add_handler(
             MessageHandler(filters.Document.ALL, self._handle_document)
         )
-        self.app.add_handler(
-            MessageHandler(filters.PHOTO, self._handle_photo)
-        )
+        self.app.add_handler(MessageHandler(filters.PHOTO, self._handle_photo))
 
         # Global error handler for unhandled exceptions in handlers
         self.app.add_error_handler(self._handle_error)
@@ -398,6 +409,7 @@ class TelegramAdapter:
             BotCommand("project", "Show current project"),
             BotCommand("switch", "Switch or start a project"),
             BotCommand("projects", "List running projects"),
+            BotCommand("files", "List or send files from project"),
             BotCommand("status", "Show bot status"),
             BotCommand("help", "Show available commands"),
         ]
@@ -487,10 +499,20 @@ class TelegramAdapter:
         if "<choice>" in last_line and "WAIT" in last_line:
             return True
 
-        # Shell prompt indicators at end of last line
+        # Shell prompt indicators at end of last line.
+        # To avoid false positives (e.g. "price = $10", "> Note:"),
+        # require either a short line or a shell-like prefix.
         prompt_markers = ("$", "#", ">", "%", "λ")
         stripped = last_line.rstrip()
-        return bool(stripped.endswith(prompt_markers))
+        if stripped.endswith(prompt_markers):
+            # Short prompt lines are almost certainly prompts
+            if len(stripped) < 60:
+                return True
+            # Longer lines: require shell-like prefix to avoid markdown/data
+            shell_prefixes = ("~", "/", ".", "root@", "user@", "[", "(", "λ")
+            if any(stripped.startswith(p) for p in shell_prefixes):
+                return True
+        return False
 
     async def _poll_chat(self, chat_id: int) -> None:
         """Poll tmux for a single chat and send new responses.
@@ -506,6 +528,8 @@ class TelegramAdapter:
         chat = self.chats.get(chat_id)
         if not chat:
             return
+        if not self.bot:
+            return
 
         full_lines = capture_tmux(chat.project, lines=1000)
 
@@ -516,16 +540,34 @@ class TelegramAdapter:
         # Override: if the last line shows the agent is actually idle,
         # don't trust stale spinner/tool-call detection in the window above
         if agent_working and self._is_agent_actually_idle(full_lines):
-            logger.debug(f"Chat {chat_id}: overriding WORKING -> IDLE (last line is idle)")
+            logger.debug(
+                f"Chat {chat_id}: overriding WORKING -> IDLE (last line is idle)"
+            )
             agent_working = False
 
-        # Show typing indicator when: user waiting (Telegram input) OR agent is working (any input source)
-        if (chat.waiting_since or agent_working) and time.time() - chat.last_typing > 4:
-            try:
-                await self.bot.send_chat_action(chat_id, "typing")
-                chat.last_typing = time.time()
-            except Exception:
-                pass  # Ignore typing errors
+        # Typing safety timeout: force-stop after _MAX_TYPING_DURATION seconds
+        timed_out = (
+            chat.typing_start and time.time() - chat.typing_start > _MAX_TYPING_DURATION
+        )
+        if timed_out:
+            logger.debug(
+                f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
+            )
+            chat.waiting_since = None
+
+        should_type = chat.waiting_since or agent_working
+        if should_type and time.time() - chat.last_typing > 4:
+            if chat.typing_start is None:
+                chat.typing_start = time.time()
+            # Suppress typing if we've been at it too long (prevents stuck indicator)
+            if time.time() - chat.typing_start <= _MAX_TYPING_DURATION:
+                try:
+                    await self.bot.send_chat_action(chat_id, "typing")
+                    chat.last_typing = time.time()
+                except Exception:
+                    pass  # Ignore typing errors
+        elif not should_type:
+            chat.typing_start = None
 
         # Error detection only when we sent the message and it's idle after 30s
         if chat.waiting_since:
@@ -559,8 +601,11 @@ class TelegramAdapter:
         # If agent is idle and there's nothing new to send, clear waiting state
         # so the typing indicator stops instead of being stuck for 30s
         if not agent_working and chat.waiting_since is not None and not cleaned:
-            logger.debug(f"Chat {chat_id}: agent idle, no new output, clearing waiting state")
+            logger.debug(
+                f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
+            )
             chat.waiting_since = None
+            chat.typing_start = None
             return
 
         if not cleaned:
@@ -571,7 +616,9 @@ class TelegramAdapter:
         if not text:
             # Same fix: if formatted output is empty and agent is idle, stop typing
             if not agent_working and chat.waiting_since is not None:
-                logger.debug(f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state")
+                logger.debug(
+                    f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
+                )
                 chat.waiting_since = None
             return
 
@@ -582,10 +629,11 @@ class TelegramAdapter:
             # Clear waiting state if agent is idle so typing doesn't get stuck
             if not agent_working and chat.waiting_since is not None:
                 chat.waiting_since = None
+                chat.typing_start = None
             return
 
         try:
-            await self.bot.send_message(  # type: ignore[union-attr]
+            await self.bot.send_message(
                 chat_id=chat_id,
                 text=text,
                 disable_web_page_preview=True,
@@ -595,12 +643,14 @@ class TelegramAdapter:
             logger.debug(f"Sent to chat {chat_id}: {text[:50]}")
             # Clear waiting state when we get a response
             chat.waiting_since = None
+            chat.typing_start = None
         except Exception as e:
             logger.error(f"Failed to send to {chat_id}: {e}")
             chat.errors_seen += 1
             # Clear waiting state on send failure to prevent stuck typing indicator
             if not agent_working:
                 chat.waiting_since = None
+                chat.typing_start = None
 
     async def _send_files_if_any(
         self, chat_id: int, chat: ChatState, lines: list[str]
@@ -622,8 +672,9 @@ class TelegramAdapter:
                 continue  # Already sent this file
 
             # SECURITY: Scan file before sending to Telegram
+            loop = asyncio.get_running_loop()
             try:
-                scan_file(file_path)
+                await loop.run_in_executor(None, scan_file, file_path)
             except ScanError as e:
                 logger.warning(f"Blocked malicious file from agent: {file_path} - {e}")
                 await self.bot.send_message(  # type: ignore[union-attr]
@@ -664,7 +715,6 @@ class TelegramAdapter:
                 chat.mark_file_sent(file_key)
             except Exception as e:
                 logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
-
 
     def _send_to_tmux(self, project: str, message: str) -> bool:
         """Send message to tmux session."""
@@ -893,9 +943,119 @@ class TelegramAdapter:
             parse_mode="Markdown",
         )
 
-    async def _handle_error(
-        self, update: object, context: CallbackContext
-    ) -> None:
+    async def _handle_files(self, update: Update, context: CallbackContext) -> None:
+        """Handle /files command — list files or send a specific one."""
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        assert update.message is not None
+
+        project_path = get_project_path(chat.project)
+        if project_path is None:
+            await update.message.reply_text(
+                f"❌ Cannot find project directory for `{chat.project}`."
+            )
+            return
+
+        resolved_project = project_path.resolve()
+
+        args = context.args or []
+        if args:
+            # Send specific file(s)
+            for name in args:
+                file_path = (project_path / name).resolve()
+                try:
+                    file_path.relative_to(resolved_project)
+                except ValueError:
+                    await update.message.reply_text(f"🚫 Invalid path: `{name}`")
+                    continue
+                if file_path.is_symlink():
+                    await update.message.reply_text(
+                        f"🚫 Symlinks not allowed: `{name}`"
+                    )
+                    continue
+                if not file_path.exists() or not file_path.is_file():
+                    await update.message.reply_text(f"❌ Not found: `{name}`")
+                    continue
+                # Size check (Telegram bot limit is 50 MB)
+                try:
+                    size = file_path.stat().st_size
+                except OSError:
+                    await update.message.reply_text(f"⚠️ Cannot read `{name}`")
+                    continue
+                if size > 50 * 1024 * 1024:
+                    await update.message.reply_text(
+                        f"📎 `{name}` is too large to send ({size / 1024 / 1024:.1f} MB). Max 50 MB."
+                    )
+                    continue
+                # Security scan
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(None, scan_file, file_path)
+                except ScanError as e:
+                    await update.message.reply_text(f"🛡️ Blocked `{name}`: {e}")
+                    chat.mark_file_sent(str(file_path))
+                    continue
+                # Send
+                try:
+                    logger.info(f"Sending file to chat {chat_id}: {file_path.name}")
+                    with open(file_path, "rb") as f:
+                        await update.message.reply_document(
+                            document=f,
+                            caption=f"📎 {file_path.name}",
+                        )
+                    chat.mark_file_sent(str(file_path))
+                except Exception as e:
+                    logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
+                    await update.message.reply_text(f"⚠️ Failed to send `{name}`")
+            return
+
+        # No args — list files
+        try:
+            all_entries = list(project_path.iterdir())
+        except OSError as e:
+            await update.message.reply_text(f"❌ Cannot read directory: {e}")
+            return
+
+        files: list[Path] = []
+        for p in all_entries:
+            try:
+                if p.is_file() and not p.is_symlink():
+                    files.append(p)
+            except OSError:
+                continue
+
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+        if not files:
+            await update.message.reply_text(
+                f"📂 No files in `{chat.project}`.\nUse `/files <filename>` to request a specific file."
+            )
+            return
+
+        lines = [f"📂 Files in `{chat.project}`:"]
+        for f in files[:20]:
+            try:
+                size = f.stat().st_size
+                if size > 1024 * 1024:
+                    size_str = f"{size / 1024 / 1024:.1f} MB"
+                elif size > 1024:
+                    size_str = f"{size / 1024:.1f} KB"
+                else:
+                    size_str = f"{size} B"
+            except OSError:
+                size_str = "?"
+            lines.append(f"  • `{f.name}` ({size_str})")
+        if len(files) > 20:
+            lines.append(f"  ... and {len(files) - 20} more")
+        lines.append("\nSend `/files <filename>` to download one.")
+
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode="Markdown",
+        )
+
+    async def _handle_error(self, update: object, context: CallbackContext) -> None:
         """Log unhandled errors from Telegram handlers and notify user."""
         logger.error(
             f"Unhandled error in handler: {context.error}",
@@ -969,12 +1129,15 @@ class TelegramAdapter:
             await file.download_to_drive(dest_path)
         except Exception as e:
             logger.error(f"Failed to download file for chat {chat_id}: {e}")
-            await update.message.reply_text("❌ Failed to download file. Please try again.")
+            await update.message.reply_text(
+                "❌ Failed to download file. Please try again."
+            )
             return
 
         # Scan the file for security issues
+        loop = asyncio.get_running_loop()
         try:
-            scan_file(dest_path)
+            await loop.run_in_executor(None, scan_file, dest_path)
         except ScanError as e:
             logger.warning(f"File upload rejected for chat {chat_id}: {e}")
             # Remove the file since it failed scan
@@ -1040,12 +1203,15 @@ class TelegramAdapter:
             await file.download_to_drive(dest_path)
         except Exception as e:
             logger.error(f"Failed to download photo for chat {chat_id}: {e}")
-            await update.message.reply_text("❌ Failed to download photo. Please try again.")
+            await update.message.reply_text(
+                "❌ Failed to download photo. Please try again."
+            )
             return
 
         # Scan the file for security issues
+        loop = asyncio.get_running_loop()
         try:
-            scan_file(dest_path)
+            await loop.run_in_executor(None, scan_file, dest_path)
         except ScanError as e:
             logger.warning(f"Photo upload rejected for chat {chat_id}: {e}")
             with suppress(OSError):
@@ -1100,6 +1266,7 @@ class TelegramAdapter:
             # Set waiting state for extended typing indicator
             chat.waiting_since = time.time()
             chat.last_typing = time.time()
+            chat.typing_start = time.time()
         else:
             logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
             # Try to start the session and retry
@@ -1109,6 +1276,7 @@ class TelegramAdapter:
                 if success:
                     chat.waiting_since = time.time()
                     chat.last_typing = time.time()
+                    chat.typing_start = time.time()
                     await update.message.reply_text(
                         f"✅ Started `{project}` and sent your message."
                     )
@@ -1145,7 +1313,7 @@ async def run(token: str, default_project: str = "gg-manager") -> None:
                 health_server.close()
                 await health_server.wait_closed()
                 raise
-            delay = min(2 ** attempt, 60)
+            delay = min(2**attempt, 60)
             logger.warning(
                 f"Telegram connection timed out (attempt {attempt}/{max_retries}), "
                 f"retrying in {delay}s..."

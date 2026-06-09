@@ -46,7 +46,9 @@ class TestSwitchBehavior:
             patch("ggchannels.telegram.adapter.get_dedup", lambda: mock_core["dedup"]),
             patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
             patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
-            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
+            patch(
+                "ggchannels.telegram.adapter._check_single_instance", return_value=True
+            ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
@@ -246,15 +248,15 @@ class TestDedupPerProject:
     def adapter_with_dedup(self, mock_dedup):
         with (
             patch("ggchannels.telegram.adapter.capture_tmux") as capture,
-            patch(
-                "ggchannels.telegram.adapter.send_to_tmux", return_value=True
-            ),
+            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True),
             patch("ggchannels.telegram.adapter.extract_since_last_input") as extract,
             patch("ggchannels.telegram.adapter.format_for_telegram") as fmt,
             patch("ggchannels.telegram.adapter.get_dedup", return_value=mock_dedup),
             patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
-            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
+            patch(
+                "ggchannels.telegram.adapter._check_single_instance", return_value=True
+            ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
@@ -368,7 +370,9 @@ class TestSendToTmux:
             ),
             patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
-            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
+            patch(
+                "ggchannels.telegram.adapter._check_single_instance", return_value=True
+            ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
@@ -426,7 +430,9 @@ class TestFileUpload:
     def adapter_with_upload(self):
         with (
             patch("ggchannels.telegram.adapter.capture_tmux", return_value=[]),
-            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True) as send,
+            patch(
+                "ggchannels.telegram.adapter.send_to_tmux", return_value=True
+            ) as send,
             patch(
                 "ggchannels.telegram.adapter.extract_since_last_input", return_value=[]
             ),
@@ -437,7 +443,9 @@ class TestFileUpload:
             ),
             patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
-            patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
+            patch(
+                "ggchannels.telegram.adapter._check_single_instance", return_value=True
+            ),
             patch("ggchannels.telegram.adapter.scan_file"),  # Mock security scan
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
         ):
@@ -475,9 +483,7 @@ class TestFileUpload:
         adapter, _ = adapter_with_upload
         adapter.get_chat(123)
 
-        with patch(
-            "ggchannels.telegram.adapter.get_project_path", return_value=None
-        ):
+        with patch("ggchannels.telegram.adapter.get_project_path", return_value=None):
             update = MagicMock()
             update.effective_chat = MagicMock(id=123)
             update.message = MagicMock()
@@ -511,7 +517,9 @@ class TestFileUpload:
         assert "too large" in update.message.reply_text.call_args[0][0]
 
     @pytest.mark.asyncio
-    async def test_handle_document_success_sends_to_tmux(self, adapter_with_upload, tmp_path):
+    async def test_handle_document_success_sends_to_tmux(
+        self, adapter_with_upload, tmp_path
+    ):
         """_handle_document downloads file and notifies tmux session."""
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
@@ -544,7 +552,9 @@ class TestFileUpload:
             update.message.reply_text.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_handle_photo_success_sends_to_tmux(self, adapter_with_upload, tmp_path):
+    async def test_handle_photo_success_sends_to_tmux(
+        self, adapter_with_upload, tmp_path
+    ):
         """_handle_photo downloads photo and notifies tmux session."""
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
@@ -576,7 +586,9 @@ class TestFileUpload:
             update.message.reply_text.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_handle_document_with_caption_sends_caption_to_tmux(self, adapter_with_upload, tmp_path):
+    async def test_handle_document_with_caption_sends_caption_to_tmux(
+        self, adapter_with_upload, tmp_path
+    ):
         """_handle_document forwards caption text to tmux alongside file."""
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
@@ -609,7 +621,9 @@ class TestFileUpload:
             assert "code.py" in sent_msg
 
     @pytest.mark.asyncio
-    async def test_handle_photo_with_caption_sends_caption_to_tmux(self, adapter_with_upload, tmp_path):
+    async def test_handle_photo_with_caption_sends_caption_to_tmux(
+        self, adapter_with_upload, tmp_path
+    ):
         """_handle_photo forwards caption text to tmux alongside photo."""
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)

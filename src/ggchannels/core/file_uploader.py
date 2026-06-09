@@ -13,12 +13,13 @@ logger = logging.getLogger(__name__)
 
 # Patterns that indicate file creation in agent output
 FILE_CREATION_PATTERNS = [
-    re.compile(r"[Cc]reated\s+([\w/\-\.]+\.[\w]+)"),
-    re.compile(r"[Gg]enerated\s+([\w/\-\.]+\.[\w]+)"),
-    re.compile(r"[Ww]rote\s+([\w/\-\.]+\.[\w]+)"),
-    re.compile(r"[Ss]aved\s+([\w/\-\.]+\.[\w]+)"),
-    re.compile(r"[Uu]pload\s+([\w/\-\.]+\.[\w]+)"),
-    re.compile(r"📎\s*([\w/\-\.]+\.[\w]+)"),
+    # Note: extension is optional to catch files like Makefile, Dockerfile, .gitignore
+    re.compile(r"[Cc]reated\s+([\w/\-\.]+(?:\.[\w]+)?)"),
+    re.compile(r"[Gg]enerated\s+([\w/\-\.]+(?:\.[\w]+)?)"),
+    re.compile(r"[Ww]rote\s+([\w/\-\.]+(?:\.[\w]+)?)"),
+    re.compile(r"[Ss]aved\s+([\w/\-\.]+(?:\.[\w]+)?)"),
+    re.compile(r"[Uu]pload\s+([\w/\-\.]+(?:\.[\w]+)?)"),
+    re.compile(r"📎\s*([\w/\-\.]+(?:\.[\w]+)?)"),
     re.compile(r"`([\w/\-\.]+\.(?:txt|md|json|csv|mp3|mp4|pdf|png|jpg|jpeg|gif|zip))`"),
 ]
 

@@ -17,13 +17,32 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # File extensions that are forbidden in uploads
-FORBIDDEN_EXTS = {".php", ".sh", ".py", ".pl", ".rb", ".exe", ".dll", ".bat", ".cmd"}
+FORBIDDEN_EXTS = {
+    ".php",
+    ".sh",
+    ".py",
+    ".pl",
+    ".rb",
+    ".exe",
+    ".dll",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+    ".js",
+    ".jar",
+    ".com",
+    ".scr",
+    ".wsf",
+    ".hta",
+}
 SENSITIVE_NAMES = {".env", ".env.local", ".env.production", ".htpasswd"}
 SENSITIVE_SUFFIXES = (".key", ".pem", "id_rsa", "id_ed25519", ".p12", ".pfx")
 
 
 class ScanError(Exception):
     """Raised when a file fails any security scan."""
+
     pass
 
 
@@ -42,11 +61,15 @@ def scan_file(file_path: Path) -> None:
     if not file_path.is_file():
         raise ScanError("Not a regular file")
 
-    # Layer 1a: Forbidden extensions
+    # Layer 1: Symlink check (defense in depth — do this first)
+    if file_path.is_symlink():
+        raise ScanError("Symlinks are not allowed")
+
+    # Layer 2a: Forbidden extensions
     if file_path.suffix.lower() in FORBIDDEN_EXTS:
         raise ScanError(f"Forbidden file type: {file_path.suffix}")
 
-    # Layer 1b: Sensitive filenames
+    # Layer 2b: Sensitive filenames
     if file_path.name in SENSITIVE_NAMES:
         raise ScanError(f"Sensitive filename: {file_path.name}")
 
@@ -56,10 +79,6 @@ def scan_file(file_path: Path) -> None:
 
     if any(file_path.name.endswith(s) for s in SENSITIVE_SUFFIXES):
         raise ScanError(f"Sensitive filename: {file_path.name}")
-
-    # Layer 2: Symlink check
-    if file_path.is_symlink():
-        raise ScanError("Symlinks are not allowed")
 
     # Layer 3: ClamAV scan
     try:
@@ -78,8 +97,10 @@ def scan_file(file_path: Path) -> None:
             logger.warning(f"ClamAV detected infection in {file_path}: {result.stdout}")
             raise ScanError("Virus/malware detected by ClamAV")
         elif result.returncode == 2:
-            logger.warning(f"ClamAV scan error for {file_path}: {result.stderr or result.stdout}")
-            # Don't block on scanner errors, but log them
+            logger.error(
+                f"ClamAV scan error for {file_path}: {result.stderr or result.stdout}"
+            )
+            # Don't block on scanner errors, but log them prominently
 
     # Layer 4: maldet scan
     try:
@@ -100,7 +121,9 @@ def scan_file(file_path: Path) -> None:
             raise ScanError("Malware detected by maldet")
         # If maldet failed for other reasons (e.g., missing signatures),
         # log but don't block - ClamAV already passed
-        logger.debug(f"maldet scan note for {file_path}: {result.stderr or result.stdout}")
+        logger.debug(
+            f"maldet scan note for {file_path}: {result.stderr or result.stdout}"
+        )
 
     logger.info(f"File scan passed: {file_path.name}")
 

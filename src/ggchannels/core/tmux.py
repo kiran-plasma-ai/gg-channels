@@ -77,7 +77,9 @@ def capture_tmux(project: str, lines: int = 100) -> list[str]:
             logger.debug(f"Session/pane not found for {project}")
             return []
 
-        all_lines = pane.capture_pane(start="-", join_wrapped=True, escape_sequences=True)
+        all_lines = pane.capture_pane(
+            start="-", join_wrapped=True, escape_sequences=True
+        )
         return all_lines[-lines:] if len(all_lines) > lines else all_lines
 
     except Exception as e:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from ggchannels.core import TOOL_INDICATORS
 
@@ -13,8 +14,22 @@ STATUS_PATTERNS = [
 ]
 
 # Placeholder values that should NOT be redacted
-_PLACEHOLDERS = {"none", "null", "not_set", "notset", "empty", "your_key_here",
-                 "changeme", "default", "example", "test", "dummy", "placeholder"}
+_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "not_set",
+        "notset",
+        "empty",
+        "your_key_here",
+        "changeme",
+        "default",
+        "example",
+        "test",
+        "dummy",
+        "placeholder",
+    }
+)
 
 
 def _replace_unless_placeholder(match: re.Match[str]) -> str:
@@ -26,13 +41,27 @@ def _replace_unless_placeholder(match: re.Match[str]) -> str:
     return f"{prefix}***REDACTED***"
 
 
+Replacer = str | Callable[[re.Match[str]], str]
+
 # Credential patterns to redact
-CREDENTIAL_PATTERNS = [
+CREDENTIAL_PATTERNS: list[tuple[re.Pattern[str], Replacer]] = [
     # API keys / tokens (case-insensitive keyword match, skip placeholders)
-    (re.compile(r"(api[_-]?key\s*[:=]\s*)(?!\s*$)(\S{10,})", re.IGNORECASE), _replace_unless_placeholder),
-    (re.compile(r"(password\s*[:=]\s*)(?!\s*$)(\S+)", re.IGNORECASE), _replace_unless_placeholder),
-    (re.compile(r"(token\s*[:=]\s*)(?!\s*$)(\S{10,})", re.IGNORECASE), _replace_unless_placeholder),
-    (re.compile(r"(secret\s*[:=]\s*)(?!\s*$)(\S+)", re.IGNORECASE), _replace_unless_placeholder),
+    (
+        re.compile(r"(api[_-]?key\s*[:=]\s*)(?!\s*$)(\S{10,})", re.IGNORECASE),
+        _replace_unless_placeholder,
+    ),
+    (
+        re.compile(r"(password\s*[:=]\s*)(?!\s*$)(\S+)", re.IGNORECASE),
+        _replace_unless_placeholder,
+    ),
+    (
+        re.compile(r"(token\s*[:=]\s*)(?!\s*$)(\S{10,})", re.IGNORECASE),
+        _replace_unless_placeholder,
+    ),
+    (
+        re.compile(r"(secret\s*[:=]\s*)(?!\s*$)(\S+)", re.IGNORECASE),
+        _replace_unless_placeholder,
+    ),
     # OpenAI / Anthropic style keys with word boundary
     (re.compile(r"\b(sk-[a-zA-Z0-9_-]{20,})\b"), r"***REDACTED***"),
     (re.compile(r"\b(pk-[a-zA-Z0-9_-]{20,})\b"), r"***REDACTED***"),
@@ -40,28 +69,72 @@ CREDENTIAL_PATTERNS = [
     (re.compile(r"\b(AKIA[0-9A-Z]{16})\b"), r"***REDACTED***"),
     (re.compile(r"\b(ASIA[0-9A-Z]{16})\b"), r"***REDACTED***"),
     # AWS secret access keys (base64, 40 chars, preceded by context)
-    (re.compile(r"(aws[_-]?secret[_-]?access[_-]?key\s*[:=]\s*)([0-9a-zA-Z/+]{40})", re.IGNORECASE), r"\1***REDACTED***"),
+    (
+        re.compile(
+            r"(aws[_-]?secret[_-]?access[_-]?key\s*[:=]\s*)([0-9a-zA-Z/+]{40})",
+            re.IGNORECASE,
+        ),
+        r"\1***REDACTED***",
+    ),
     # Google API keys
     (re.compile(r"\b(AIza[0-9A-Za-z_-]{35})\b"), r"***REDACTED***"),
     # Stripe keys
     (re.compile(r"\b((sk|pk)_(live|test)_[0-9a-zA-Z]{24,})\b"), r"***REDACTED***"),
     # Database connection strings
-    (re.compile(r"((?:postgres(?:ql)?|mysql|mongodb|redis)://[^\s\"]+)", re.IGNORECASE), r"***REDACTED***"),
-    # GitHub tokens
+    (
+        re.compile(
+            r"((?:postgres(?:ql)?|mysql|mongodb|redis)://[^\s\"]+)", re.IGNORECASE
+        ),
+        r"***REDACTED***",
+    ),
+    # GitHub tokens (classic + fine-grained)
     (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{36,})\b"), r"***REDACTED***"),
+    (re.compile(r"\b(github_pat_[A-Za-z0-9_]{36,})\b"), r"***REDACTED***"),
     # Slack tokens
     (re.compile(r"\b(xox[baprs]-[0-9a-zA-Z-]+)\b"), r"***REDACTED***"),
     # JWT tokens
-    (re.compile(r"\b(eyJ[0-9a-zA-Z_-]*\.[0-9a-zA-Z_-]*\.[0-9a-zA-Z_-]*)\b"), r"***REDACTED***"),
+    (
+        re.compile(r"\b(eyJ[0-9a-zA-Z_-]*\.[0-9a-zA-Z_-]*\.[0-9a-zA-Z_-]*)\b"),
+        r"***REDACTED***",
+    ),
     # Bearer / Basic auth
-    (re.compile(r"(Bearer\s+)(?!\s*$)([\w\-]{10,})", re.IGNORECASE), r"\1***REDACTED***"),
-    (re.compile(r"(Basic\s+)([A-Za-z0-9+/=]{10,})", re.IGNORECASE), r"\1***REDACTED***"),
+    (
+        re.compile(r"(Bearer\s+)(?!\s*$)([\w\-]{10,})", re.IGNORECASE),
+        r"\1***REDACTED***",
+    ),
+    (
+        re.compile(r"(Basic\s+)([A-Za-z0-9+/=]{10,})", re.IGNORECASE),
+        r"\1***REDACTED***",
+    ),
     # Private keys (headers only, since we process line-by-line)
     (re.compile(r"(-----BEGIN [A-Z ]+ PRIVATE KEY-----)"), r"***REDACTED***"),
     (re.compile(r"(-----END [A-Z ]+ PRIVATE KEY-----)"), r"***REDACTED***"),
     (re.compile(r"(-----BEGIN [A-Z ]+ CERTIFICATE-----)"), r"***REDACTED***"),
     (re.compile(r"(-----END [A-Z ]+ CERTIFICATE-----)"), r"***REDACTED***"),
 ]
+
+
+def _redact_pem_blocks(lines: list[str]) -> list[str]:
+    """Redact multi-line PEM private key / certificate blocks.
+
+    Line-by-line regex only catches BEGIN/END headers, leaving the base64
+    body exposed. This pre-filter removes the entire PEM block.
+    """
+    result: list[str] = []
+    in_pem = False
+    for line in lines:
+        if re.search(r"-----BEGIN\s+([A-Z ]+\s+)?(PRIVATE KEY|CERTIFICATE)-----", line):
+            in_pem = True
+            result.append("***REDACTED***")
+            continue
+        if re.search(r"-----END\s+([A-Z ]+\s+)?(PRIVATE KEY|CERTIFICATE)-----", line):
+            in_pem = False
+            result.append("***REDACTED***")
+            continue
+        if in_pem:
+            continue
+        result.append(line)
+    return result
 
 
 def _redact_credentials(line: str) -> str:
@@ -106,6 +179,7 @@ def format_for_telegram(
     if not lines:
         return ""
 
+    lines = _redact_pem_blocks(lines)
     filtered = [
         _redact_credentials(line.strip())
         for line in lines
@@ -138,6 +212,7 @@ def format_for_voice(
     if not lines:
         return ""
 
+    lines = _redact_pem_blocks(lines)
     filtered = [
         _redact_credentials(line.strip())
         for line in lines
