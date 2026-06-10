@@ -586,6 +586,7 @@ class TelegramAdapter:
                 f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
             )
             chat.waiting_since = None
+            chat.typing_start = None
 
         should_type = chat.waiting_since or agent_working
         if should_type and time.time() - chat.last_typing > 4:
@@ -625,18 +626,28 @@ class TelegramAdapter:
         except Exception:
             pass
 
-        # Skip extraction when agent is idle and no pending message — prevents
-        # user typing from leaking into Telegram when there's nothing to send.
-        if not agent_working and chat.waiting_since is None:
-            return
-
         # Use get_latest_response for wire.jsonl-aware extraction (kimi-code)
-        # Falls back to tmux capture + cleaning for other agents
+        # Falls back to tmux capture + cleaning for other agents or when wire
+        # returns empty (e.g. wire format mismatch or user typed in tmux directly)
         try:
             cleaned = get_latest_response(chat.project, agent=chat.agent)
         except Exception:
-            # Fallback to legacy tmux extraction
-            cleaned = extract_since_last_input(full_lines, agent=chat.agent)
+            cleaned = []
+
+        # Skip extraction when agent is idle and no pending message — prevents
+        # user typing from leaking into Telegram when there's nothing to send.
+        # Exception: if wire produced a response (e.g. user typed directly in tmux),
+        # we still want to deliver it.
+        if not cleaned and not agent_working and chat.waiting_since is None:
+            return
+
+        if not cleaned:
+            # Wire file may exist but use an unsupported format, or this is a
+            # non-kimi agent — fall back to tmux extraction.
+            try:
+                cleaned = extract_since_last_input(full_lines, agent=chat.agent)
+            except Exception:
+                cleaned = []
         dedup = get_dedup()
         new_cleaned = []
         for line in cleaned:
