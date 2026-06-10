@@ -44,7 +44,6 @@ from ggchannels.core import (
     get_latest_response,
     get_project_path,
     infer_agent,
-    is_idle_from_lines,
     list_sessions,
     scan_file,
     send_to_tmux,
@@ -62,6 +61,7 @@ _log_level = os.environ.get("GG_TELEGRAM_LOG_LEVEL", "INFO").upper()
 _root.setLevel(getattr(logging, _log_level, logging.INFO))
 # Suppress noisy third-party loggers
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 logging.getLogger("libtmux").setLevel(logging.WARNING)
 
@@ -487,7 +487,7 @@ class TelegramAdapter:
 
     @staticmethod
     def _is_agent_actually_idle(lines: list[str]) -> bool:
-        """Check if the agent is truly idle by looking at the last line.
+        """Check if the agent is truly idle by looking at recent lines.
 
         gg-core's detect_state_from_lines scans the last 25 lines for spinners
         and tool calls, which can return WORKING for stale output. This function
@@ -496,12 +496,13 @@ class TelegramAdapter:
         Idle indicators:
         - <choice>STOP</choice> — agent explicitly stopped
         - Shell prompt at end — agent at prompt waiting for input
+        - KIMI input box (│ >) — agent waiting for user input
         """
         if not lines:
             return False
 
-        # Check last 3 non-empty lines
-        recent = [line for line in lines[-3:] if line.strip()]
+        # Check last 5 non-empty lines (wider window to catch input box)
+        recent = [line for line in lines[-5:] if line.strip()]
         if not recent:
             return False
 
@@ -514,6 +515,15 @@ class TelegramAdapter:
         # Agent explicitly waiting for user input
         if "<choice>" in last_line and "WAIT" in last_line:
             return True
+
+        # KIMI input box: the "│ >" or "│ ✨" pattern indicates idle prompt
+        # This appears before the context line, so check all recent lines
+        for line in recent:
+            stripped = line.strip()
+            if stripped == "│ >" or stripped.startswith("│ >"):
+                return True
+            if stripped.startswith("│ ✨"):
+                return True
 
         # Shell prompt indicators at end of last line.
         # To avoid false positives (e.g. "price = $10", "> Note:"),
@@ -592,9 +602,10 @@ class TelegramAdapter:
             chat.typing_start = None
 
         # Error detection only when we sent the message and it's idle after 30s
+        # Use wire-based state for consistency with agent_working flag
         if chat.waiting_since:
             elapsed = time.time() - chat.waiting_since
-            if elapsed > 30 and is_idle_from_lines(full_lines):
+            if elapsed > 30 and not agent_working:
                 # Diagnose the specific issue
                 error_msg = self._diagnose_session_issue(chat.project, full_lines)
                 logger.warning(f"Chat {chat_id}: {error_msg}")
@@ -605,7 +616,14 @@ class TelegramAdapter:
                 chat.waiting_since = None  # Clear to prevent spam
 
         # Check for files created by the agent (do this before early returns)
+        # Also check wire output for file mentions that tmux might not show yet
         await self._send_files_if_any(chat_id, chat, full_lines)
+        try:
+            wire_lines = get_latest_response(chat.project, agent=chat.agent)
+            if wire_lines:
+                await self._send_files_if_any(chat_id, chat, wire_lines)
+        except Exception:
+            pass
 
         # Skip extraction when agent is idle and no pending message — prevents
         # user typing from leaking into Telegram when there's nothing to send.
