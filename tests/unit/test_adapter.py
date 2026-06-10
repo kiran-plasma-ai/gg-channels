@@ -50,9 +50,7 @@ class TestSwitchBehavior:
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
             ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
-            patch(
-                "ggchannels.telegram.adapter.start_session", return_value=None
-            ),
+            patch("ggchannels.telegram.adapter.start_session", return_value=None),
             patch(
                 "ggchannels.telegram.adapter.get_latest_response",
                 return_value=[],
@@ -271,9 +269,7 @@ class TestDedupPerProject:
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
             ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
-            patch(
-                "ggchannels.telegram.adapter.start_session", return_value=None
-            ),
+            patch("ggchannels.telegram.adapter.start_session", return_value=None),
             patch(
                 "ggchannels.telegram.adapter.get_latest_response",
                 return_value=[],
@@ -598,7 +594,7 @@ class TestFileUpload:
             update = MagicMock()
             update.effective_chat = MagicMock(id=123)
             update.message = MagicMock()
-            photo = MagicMock(file_id="photo1", file_unique_id="uniq1")
+            photo = MagicMock(file_id="photo1", file_unique_id="uniq1", file_size=100)
             update.message.photo = [photo]
             update.message.caption = None
             update.message.reply_text = AsyncMock()
@@ -667,7 +663,7 @@ class TestFileUpload:
             update = MagicMock()
             update.effective_chat = MagicMock(id=123)
             update.message = MagicMock()
-            photo = MagicMock(file_id="photo1", file_unique_id="uniq1")
+            photo = MagicMock(file_id="photo1", file_unique_id="uniq1", file_size=100)
             update.message.photo = [photo]
             update.message.caption = "see the error here"
             update.message.reply_text = AsyncMock()

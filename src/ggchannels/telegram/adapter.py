@@ -60,8 +60,10 @@ _root.addHandler(_handler)
 # Allow log level override via environment (e.g., WARNING to reduce noise)
 _log_level = os.environ.get("GG_TELEGRAM_LOG_LEVEL", "INFO").upper()
 _root.setLevel(getattr(logging, _log_level, logging.INFO))
+# Suppress noisy third-party loggers
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
+logging.getLogger("libtmux").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------------------
@@ -1060,9 +1062,9 @@ class TelegramAdapter:
             return
 
         lines = [f"📂 Files in `{chat.project}`:"]
-        for f in files[:20]:
+        for file_path in files[:20]:
             try:
-                size = f.stat().st_size
+                size = file_path.stat().st_size
                 if size > 1024 * 1024:
                     size_str = f"{size / 1024 / 1024:.1f} MB"
                 elif size > 1024:
@@ -1071,7 +1073,7 @@ class TelegramAdapter:
                     size_str = f"{size} B"
             except OSError:
                 size_str = "?"
-            lines.append(f"  • `{f.name}` ({size_str})")
+            lines.append(f"  • `{file_path.name}` ({size_str})")
         if len(files) > 20:
             lines.append(f"  ... and {len(files) - 20} more")
         lines.append("\nSend `/files <filename>` to download one.")
@@ -1210,9 +1212,10 @@ class TelegramAdapter:
 
         # Telegram bot API limit is 20 MB
         max_size = 20 * 1024 * 1024
-        if photo.file_size and photo.file_size > max_size:
+        file_size = photo.file_size or 0
+        if file_size > max_size:
             await update.message.reply_text(
-                f"❌ Photo too large ({photo.file_size / 1024 / 1024:.1f} MB). Max 20 MB."
+                f"❌ Photo too large ({file_size / 1024 / 1024:.1f} MB). Max 20 MB."
             )
             return
 

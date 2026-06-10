@@ -43,7 +43,7 @@ GATEWAY_CORE_VENV := $(GATEWAY_HOME)/gg-core/.venv
 GATEWAY_CORE_PYTHON := $(GATEWAY_CORE_VENV)/bin/python3
 GATEWAY_VENV := $(GATEWAY_HOME)/gg-channels/.venv
 GATEWAY_PYTHON := $(GATEWAY_VENV)/bin/python3
-GATEWAY_SSH := ssh -i $(HOME)/.ssh/node $(GATEWAY_HOST)
+GATEWAY_SSH := ssh -i $(shell echo $$HOME)/.ssh/node $(GATEWAY_HOST)
 
 # Files to sync (everything except build artifacts and secrets)
 SYNC_EXCLUDES := --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' --exclude='*.log' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' --exclude='dist'
@@ -131,10 +131,24 @@ config:
 # Local deploy — reinstall from source
 # -----------------------------------------------------------------------------
 
-deploy-local:
-	@echo "=== Reinstalling gg-channels locally ==="
+deploy-local: install
+	@echo ""
+	@echo "=== Deploying gg-channels locally ==="
+	@echo ""
+	@echo "[1/4] Reinstalling from source..."
 	@uv sync --reinstall-package gg-core 2>&1 | tail -3
-	@echo "=== Local reinstall complete ==="
+	@echo ""
+	@echo "[2/4] Running local tests..."
+	@uv run pytest tests/ -v 2>&1 | tail -5
+	@echo ""
+	@echo "[3/4] Checking gg-core health..."
+	@gg doctor || { echo "WARNING: gg doctor failed"; }
+	@echo ""
+	@echo "[4/4] Checking service status..."
+	@systemctl --user status gg-telegram --no-pager 2>/dev/null | head -3 || echo "gg-telegram: not running"
+	@systemctl --user status gg-voice --no-pager 2>/dev/null | head -3 || echo "gg-voice: not running"
+	@echo ""
+	@echo "=== gg-channels local deploy complete ==="
 
 # -----------------------------------------------------------------------------
 # Deploy to gateway
@@ -174,9 +188,12 @@ deploy: quality
 	@echo "[7/8] Installing systemd services on gateway..."
 	@$(GATEWAY_SSH) 'mkdir -p ~/.config/systemd/user && cp $(GATEWAY_DIR)/systemd/user/*.service ~/.config/systemd/user/ 2>/dev/null || true && cp -r $(GATEWAY_DIR)/systemd/user/*.service.d ~/.config/systemd/user/ 2>/dev/null || true && systemctl --user daemon-reload'
 	@echo ""
-	@echo "[8/8] Restarting services..."
+	@echo "[8/9] Restarting services..."
 	@$(GATEWAY_SSH) 'systemctl --user reset-failed gg-telegram gg-voice gg-telegram-docent 2>/dev/null; systemctl --user restart gg-telegram gg-voice gg-telegram-docent'
 	@sleep 2
+	@echo ""
+	@echo "[9/9] Checking gateway health..."
+	@$(GATEWAY_SSH) '$(GATEWAY_CORE_PYTHON) -c "import sys; sys.path.insert(0, \"$(GATEWAY_CORE)/src\"); from gg_core.cli.run import cmd_doctor; sys.exit(cmd_doctor())"' || { echo "WARNING: gg doctor failed on gateway"; }
 	@echo ""
 	@echo "=== Service status ==="
 	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram --no-pager 2>/dev/null | head -8 || echo "telegram: not running"'
