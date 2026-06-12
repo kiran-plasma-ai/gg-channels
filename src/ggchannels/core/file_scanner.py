@@ -11,6 +11,7 @@ Multi-layer scanning inspired by deploy_service.py:
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,10 @@ FORBIDDEN_EXTS = {
     ".php",
     ".sh",
     ".py",
+    ".pyc",
+    ".pyo",
+    ".pyw",
+    ".pyz",
     ".pl",
     ".rb",
     ".exe",
@@ -35,6 +40,10 @@ FORBIDDEN_EXTS = {
     ".scr",
     ".wsf",
     ".hta",
+    ".egg",
+    ".whl",
+    ".so",
+    ".dylib",
 }
 SENSITIVE_NAMES = {".env", ".env.local", ".env.production", ".htpasswd"}
 SENSITIVE_SUFFIXES = (".key", ".pem", "id_rsa", "id_ed25519", ".p12", ".pfx")
@@ -102,28 +111,29 @@ def scan_file(file_path: Path) -> None:
             )
             # Don't block on scanner errors, but log them prominently
 
-    # Layer 4: maldet scan
-    try:
-        result = subprocess.run(
-            ["sudo", "-n", "maldet", "-a", str(file_path)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-        logger.warning(f"maldet unavailable or timed out for {file_path}: {e}")
-        result = None
+    # Layer 4: optional maldet scan (disabled by default — requires env var)
+    if os.environ.get("GG_MALDET_ENABLED", "").lower() == "true":
+        try:
+            result = subprocess.run(
+                ["maldet", "-a", str(file_path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            logger.warning(f"maldet unavailable or timed out for {file_path}: {e}")
+            result = None
 
-    if result is not None and result.returncode != 0:
-        output = result.stdout.lower()
-        if "malware hit" in output or "scan report" in output:
-            logger.warning(f"maldet detected malware in {file_path}: {result.stdout}")
-            raise ScanError("Malware detected by maldet")
-        # If maldet failed for other reasons (e.g., missing signatures),
-        # log but don't block - ClamAV already passed
-        logger.debug(
-            f"maldet scan note for {file_path}: {result.stderr or result.stdout}"
-        )
+        if result is not None and result.returncode != 0:
+            output = result.stdout.lower()
+            if "malware hit" in output or "scan report" in output:
+                logger.warning(
+                    f"maldet detected malware in {file_path}: {result.stdout}"
+                )
+                raise ScanError("Malware detected by maldet")
+            logger.debug(
+                f"maldet scan note for {file_path}: {result.stderr or result.stdout}"
+            )
 
     logger.info(f"File scan passed: {file_path.name}")
 

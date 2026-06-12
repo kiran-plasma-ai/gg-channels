@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import functools
 import hashlib
 import json
 import logging
 import os
 import signal
+import tempfile
 import time
 from collections import deque
 from contextlib import suppress
@@ -31,6 +33,7 @@ from telegram.ext import (
 )
 
 from ggchannels.core import (
+    AgentState,
     ScanError,
     SessionError,
     SessionExists,
@@ -52,18 +55,374 @@ from ggchannels.core import (
 )
 
 logger = logging.getLogger(__name__)
-_root = logging.getLogger()
-_handler = logging.StreamHandler()
-_handler.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
-_root.addHandler(_handler)
-# Allow log level override via environment (e.g., WARNING to reduce noise)
-_log_level = os.environ.get("GG_TELEGRAM_LOG_LEVEL", "INFO").upper()
-_root.setLevel(getattr(logging, _log_level, logging.INFO))
-# Suppress noisy third-party loggers
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
-logging.getLogger("telegram").setLevel(logging.WARNING)
-logging.getLogger("libtmux").setLevel(logging.WARNING)
+
+# Verbose debug logging toggle. Set GG_TELEGRAM_VERBOSE=1 to enable
+# per-poll debug output (wire extraction, file detection, dedup).
+_VERBOSE = os.environ.get("GG_TELEGRAM_VERBOSE", "").lower() in ("1", "true", "yes")
+
+
+def _vdebug(msg: str, *args: object, **kwargs: object) -> None:
+    """Verbose debug log — only emitted when GG_TELEGRAM_VERBOSE is set.
+
+    Use for high-frequency per-poll diagnostics that would spam logs
+    in normal operation but are useful when tracing a specific issue.
+    """
+    if _VERBOSE:
+        logger.debug(msg, *args, **kwargs)
+
+
+def _configure_logging() -> None:
+    """Configure logging for the adapter. Idempotent — safe to call multiple times."""
+    root = logging.getLogger()
+    # Only add handler if none exists (prevents accumulation on re-import)
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(name)s %(levelname)s %(message)s"))
+        root.addHandler(handler)
+    # Allow log level override via environment (e.g., WARNING to reduce noise)
+    level = os.environ.get("GG_TELEGRAM_LOG_LEVEL", "INFO").upper()
+    root.setLevel(getattr(logging, level, logging.INFO))
+    # Suppress noisy third-party loggers
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("telegram").setLevel(logging.WARNING)
+    logging.getLogger("libtmux").setLevel(logging.WARNING)
+
+
+# ---------------------------------------------------------------------------
+# Wire tail reader — incremental wire.jsonl reader for kimi-code sessions
+# ---------------------------------------------------------------------------
+
+class WireTailReader:
+    """Incremental reader for kimi-code wire.jsonl files.
+
+    wire.jsonl is append-only, so we can track file position and only read
+    new lines. This avoids re-reading the entire growing file every poll.
+
+    The reader accumulates events in memory and extracts assistant text from
+    the most recent turn. It returns only *new* text that hasn't been returned
+    before, using a content hash for deduplication.
+    """
+
+    def __init__(self, wire_path: Path) -> None:
+        self.wire_path = wire_path
+        self._position = 0
+        self._inode: int | None = None
+        self._size = 0
+        self._events: list[dict] = []
+        self._last_returned_hash: str | None = None
+        self._reset()
+
+    def _reset(self) -> None:
+        """Reset state when file is truncated or replaced."""
+        self._position = 0
+        self._events = []
+        self._last_returned_hash = None
+        try:
+            stat = self.wire_path.stat()
+            self._inode = stat.st_ino
+            self._size = stat.st_size
+        except OSError:
+            self._inode = None
+            self._size = 0
+
+    def _file_changed(self) -> bool:
+        """Check if the file has been replaced or truncated."""
+        try:
+            stat = self.wire_path.stat()
+            if self._inode is not None and stat.st_ino != self._inode:
+                return True  # File was replaced
+            if stat.st_size < self._size:
+                return True  # File was truncated
+            return False
+        except OSError:
+            return True  # File disappeared
+
+    def _read_new_events(self) -> list[dict]:
+        """Read only new lines from the wire file since last read."""
+        if self._file_changed():
+            self._reset()
+
+        new_events: list[dict] = []
+        try:
+            with open(self.wire_path, "r", encoding="utf-8") as f:
+                f.seek(self._position)
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        new_events.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+                self._position = f.tell()
+                try:
+                    stat = self.wire_path.stat()
+                    self._size = stat.st_size
+                    self._inode = stat.st_ino
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return new_events
+
+    def read(self) -> list[str]:
+        """Read new assistant text from the wire file.
+
+        Returns only text that hasn't been returned in a previous call.
+        Uses content hashing to detect truly new responses.
+        """
+        new_events = self._read_new_events()
+        if not new_events:
+            return []
+
+        self._events.extend(new_events)
+
+        # Extract assistant text from the most recent turn
+        # Find the last user message in our accumulated events
+        last_user_idx = -1
+        for i, event in enumerate(self._events):
+            if (
+                event.get("type") == "context.append_message"
+                and event.get("message", {}).get("role") == "user"
+            ):
+                last_user_idx = i
+
+        # MEMORY FIX: Prune events before the last user message.
+        # Events before the last user message are irrelevant for future
+        # extraction — we only care about the current turn. This prevents
+        # unbounded memory growth as the wire file grows over a long session.
+        if last_user_idx > 0:
+            self._events = self._events[last_user_idx:]
+            last_user_idx = 0
+
+        start_idx = last_user_idx if last_user_idx >= 0 else 0
+        live_parts: list[str] = []
+        finalized: list[str] = []
+
+        for event in self._events[start_idx:]:
+            # Live generation events: content.part
+            if event.get("type") == "context.append_loop_event":
+                evt = event.get("event", {})
+                if evt.get("type") == "content.part":
+                    part = evt.get("part", {})
+                    if part.get("type") == "text":
+                        text = part.get("text", "")
+                        if text:
+                            live_parts.append(text)
+
+            # Finalized assistant messages
+            elif event.get("type") == "context.append_message":
+                msg = event.get("message", {})
+                if msg.get("role") == "assistant":
+                    for item in msg.get("content", []):
+                        if item.get("type") == "text":
+                            text = item.get("text", "")
+                            if text:
+                                finalized.append(text)
+
+        # Prefer finalized messages over live chunks
+        result = finalized if finalized else live_parts
+        if not result:
+            return []
+
+        # Hash the result to detect if it's new
+        content_hash = hashlib.sha256("".join(result).encode()).hexdigest()[:16]
+        if content_hash == self._last_returned_hash:
+            return []
+
+        self._last_returned_hash = content_hash
+        return result
+
+
+# Per-project wire reader cache
+_wire_readers: dict[str, WireTailReader] = {}
+
+
+def _get_wire_reader(wire_path: Path) -> WireTailReader:
+    """Get or create a WireTailReader for a given wire path."""
+    key = str(wire_path)
+    if key not in _wire_readers:
+        _wire_readers[key] = WireTailReader(wire_path)
+    return _wire_readers[key]
+
+
+def _find_kimi_wire_path(project: str) -> Path | None:
+    """Find the active kimi-code wire.jsonl for a project.
+
+    Uses the same logic as gg-core's find_kimi_wire_path but caches
+    the result for 60 seconds to avoid repeated directory scans.
+    Wire paths are stable during a session but may change on restart.
+    """
+    from gg_core.core.wire import find_kimi_wire_path as _core_find
+
+    return _core_find(project)
+
+
+# Time-based cache for wire path lookups: (project) -> (path, timestamp)
+_wire_path_cache: dict[str, tuple[Path | None, float]] = {}
+_WIRE_PATH_CACHE_TTL = 60.0
+
+
+def _find_kimi_wire_path_cached(project: str) -> Path | None:
+    """Cached version of _find_kimi_wire_path with 60s TTL."""
+    now = time.time()
+    if project in _wire_path_cache:
+        path, cached_at = _wire_path_cache[project]
+        if now - cached_at < _WIRE_PATH_CACHE_TTL:
+            return path
+    # Cache miss or expired — call the underlying function
+    path = _find_kimi_wire_path(project)
+    _wire_path_cache[project] = (path, now)
+    return path
+
+
+# Replace the original function with the cached version
+_find_kimi_wire_path = _find_kimi_wire_path_cached
+
+
+def _extract_kimi_wire_text(wire_path: Path) -> list[str]:
+    """Extract latest assistant text using incremental wire reader."""
+    reader = _get_wire_reader(wire_path)
+    return reader.read()
+
+
+# ---------------------------------------------------------------------------
+# Gateway wire.jsonl parser (newer kimi-code format)
+# ---------------------------------------------------------------------------
+
+
+def _find_gateway_wire_path(project: str) -> Path | None:
+    """Find the active wire.jsonl for gateway kimi-code sessions.
+
+    Gateway stores wire at ~/.kimi/sessions/<md5(working_dir)>/<project>/wire.jsonl.
+    The session directory name is the md5 hash of the working directory path
+    (e.g. ~/project → 51c5c9a1fa5e82616162368456b1c4ae).
+
+    Uses the actual tmux pane working directory for the hash computation,
+    falling back to ~/project if the tmux session is not running.
+    """
+    base = Path.home() / ".kimi" / "sessions"
+    if not base.exists():
+        return None
+
+    # Use actual working directory from tmux for accurate hash
+    try:
+        project_path = get_project_path(project)
+    except Exception:
+        project_path = None
+
+    if project_path:
+        expected_hash = hashlib.md5(str(project_path).encode()).hexdigest()
+        expected_dir = base / expected_hash / project
+        wire = expected_dir / "wire.jsonl"
+        if wire.exists():
+            return wire
+
+    # Fallback to home-based assumption
+    working_dir = str(Path.home() / project)
+    expected_hash = hashlib.md5(working_dir.encode()).hexdigest()
+    expected_dir = base / expected_hash / project
+    wire = expected_dir / "wire.jsonl"
+    if wire.exists():
+        return wire
+
+    # Last resort: scan all session directories (handles non-standard working dirs)
+    candidates: list[Path] = []
+    for d in base.iterdir():
+        if d.is_dir():
+            w = d / project / "wire.jsonl"
+            if w.exists():
+                candidates.append(w)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def _extract_gateway_wire_text(wire_path: Path) -> list[str]:
+    """Extract latest assistant response from gateway wire.jsonl.
+
+    Gateway format uses TurnBegin/ContentPart/TurnEnd events:
+    - TurnBegin with user_input (list of {type: "text", text: ...}) = user turn
+    - TurnBegin with NO user_input = agent turn
+    - ContentPart with payload.type="text" and payload.text = agent text
+    - TurnEnd = end of turn
+
+    Returns text parts from the most recent agent turn.
+    """
+    events: list[dict] = []
+    with open(wire_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+    if not events:
+        return []
+
+    # Find the last TurnBegin with dict user_input (last user message)
+    last_user_idx = -1
+    for i, event in enumerate(events):
+        msg = event.get("message", {})
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") != "TurnBegin":
+            continue
+        payload = msg.get("payload", {})
+        ui = payload.get("user_input", [])
+        if (
+            ui
+            and isinstance(ui, list)
+            and len(ui) > 0
+            and isinstance(ui[0], dict)
+            and ui[0].get("type") == "text"
+        ):
+            last_user_idx = i
+
+    if last_user_idx < 0:
+        return []
+
+    # Collect ContentPart texts from the agent turn after last user.
+    # Track whether we're inside an agent turn to avoid collecting tool
+    # outputs from intermediate turns.
+    parts: list[str] = []
+    in_agent_turn = False
+    for event in events[last_user_idx + 1 :]:
+        msg = event.get("message", {})
+        if not isinstance(msg, dict):
+            continue
+        msg_type = msg.get("type")
+        if msg_type == "TurnBegin":
+            payload = msg.get("payload", {})
+            ui = payload.get("user_input", [])
+            if (
+                ui
+                and isinstance(ui, list)
+                and len(ui) > 0
+                and isinstance(ui[0], dict)
+                and ui[0].get("type") == "text"
+            ):
+                break  # New user turn
+            # First TurnBegin without user_input after a user turn starts
+            # the agent turn. Subsequent ones are ignored.
+            if not in_agent_turn:
+                in_agent_turn = True
+            continue
+        if msg_type == "TurnEnd":
+            # End of agent turn — stop collecting
+            break
+        if msg_type == "ContentPart" and in_agent_turn:
+            payload = msg.get("payload", {})
+            if payload.get("type") == "text":
+                text = payload.get("text", "")
+                if text and text.strip():
+                    parts.append(text)
+
+    return parts
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +437,31 @@ async def _health_handler(
 ) -> None:
     """Minimal HTTP health endpoint."""
     try:
-        request = await reader.read(256)
+        # Read full HTTP request headers (up to 4KB to prevent DoS)
+        request = b""
+        while b"\r\n\r\n" not in request and len(request) < 4096:
+            chunk = await reader.read(1024)
+            if not chunk:
+                break
+            request += chunk
+        if not request:
+            return
+
+        # Validate HTTP method
+        method = request.split(b" ")[0].decode(errors="replace").upper()
+        if method not in ("GET", "HEAD"):
+            body = json.dumps({"error": "method not allowed"})
+            response = (
+                f"HTTP/1.1 405 Method Not Allowed\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+                f"{body}"
+            )
+            writer.write(response.encode())
+            await writer.drain()
+            return
+
         path = request.decode(errors="replace").split(" ")[1] if request else "/"
 
         if path == "/health":
@@ -248,12 +631,18 @@ class TelegramAdapter:
         # Per-chat state; user sends messages to register their chat_id
         self.chats: dict[int, ChatState] = {}
 
+        # Per-chat locks to serialize concurrent handlers for the same chat
+        self._chat_locks: dict[int, asyncio.Lock] = {}
+
         # Polling control
         self._polling = False
         self._poll_task: asyncio.Task[None] | None = None
         self._start_time = time.time()
         self._poll_count = 0
         self._last_heartbeat = 0.0
+
+        # Configure logging (idempotent)
+        _configure_logging()
 
         # Check for single instance
         if not _check_single_instance(token):
@@ -267,29 +656,38 @@ class TelegramAdapter:
                 project=self.default_project,
                 agent=infer_agent(self.default_project),
             )
-            # Seed dedup with current response to avoid re-sending on connect.
-            # Use get_latest_response for wire-aware dedup seeding (kimi-code)
-            # so the dedup hashes match what the poll loop will produce.
-            try:
-                cleaned = get_latest_response(
-                    self.default_project, agent=infer_agent(self.default_project)
-                )
-            except Exception:
-                # Fallback to tmux extraction for non-kimi agents
-                current_lines = capture_tmux(self.default_project, lines=500)
-                cleaned = extract_since_last_input(
-                    current_lines, agent=infer_agent(self.default_project)
-                )
-            for line in cleaned:
-                get_dedup().check_and_add(self.default_project, line)
         return self.chats[chat_id]
 
-    def set_chat_project(self, chat_id: int, project: str) -> None:
+    async def _seed_dedup(self, chat: ChatState) -> None:
+        """Seed dedup for a chat's project to prevent flood on connect/switch."""
+        loop = asyncio.get_running_loop()
+        try:
+            cleaned = await loop.run_in_executor(
+                None, lambda: get_latest_response(chat.project, agent=chat.agent)
+            )
+        except Exception:
+            try:
+                current_lines = await loop.run_in_executor(
+                    None, capture_tmux, chat.project, 500
+                )
+                cleaned = await loop.run_in_executor(
+                    None, extract_since_last_input, current_lines, chat.agent
+                )
+            except Exception:
+                cleaned = []
+        for line in cleaned:
+            get_dedup().check_and_add(chat.project, line)
+
+    async def set_chat_project(self, chat_id: int, project: str) -> None:
         """Set project for a chat and infer agent."""
         chat = self.get_chat(chat_id)
+        old_project = chat.project
+        if old_project == project:
+            return
         chat.project = project
         chat.agent = infer_agent(project)
         chat.last_capture_index = 0
+        await self._seed_dedup(chat)
 
     async def _ensure_session(self, project: str) -> tuple[bool, str | None]:
         """Ensure a tmux session is running, starting it if necessary.
@@ -306,8 +704,9 @@ class TelegramAdapter:
             error_message: None on success, error string on failure
         """
         # Check if already running
+        loop = asyncio.get_running_loop()
         try:
-            sessions = list_sessions()
+            sessions = await loop.run_in_executor(None, list_sessions)
             if project in sessions:
                 return False, None
         except Exception as e:
@@ -460,7 +859,7 @@ class TelegramAdapter:
 
             self._poll_count += 1
             now = time.time()
-            if now - self._last_heartbeat >= 300:
+            if now - self._last_heartbeat >= 3600:
                 self._last_heartbeat = now
                 logger.info(
                     f"Heartbeat: {self._poll_count} polls, "
@@ -481,6 +880,8 @@ class TelegramAdapter:
         for chat_id in list(self.chats):
             try:
                 await self._poll_chat(chat_id)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.error(f"Poll error for chat {chat_id}: {e}")
                 self.chats[chat_id].errors_seen += 1
@@ -557,169 +958,249 @@ class TelegramAdapter:
         if not self.bot:
             return
 
-        full_lines = capture_tmux(chat.project, lines=1000)
+        # Serialize per-chat access to prevent races between poll and handlers
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            # Run synchronous tmux/libtmux calls in executor to avoid blocking
+            # the event loop for other chats
+            loop = asyncio.get_running_loop()
+            full_lines = await loop.run_in_executor(None, capture_tmux, chat.project, 1000)
 
-        # Detect agent state for typing indicator and error handling
-        # Use detect_state(project) which uses wire.jsonl for kimi-code sessions
-        # for accurate state detection instead of stale tmux pane text
-        try:
-            agent_state = detect_state(chat.project)
-        except Exception:
-            # Fallback to tmux-based detection if wire read fails
-            agent_state = detect_state_from_lines(full_lines)
-        agent_working = agent_state.name == "WORKING"
-
-        # Override: if the last line shows the agent is actually idle,
-        # don't trust stale spinner/tool-call detection in the window above
-        if agent_working and self._is_agent_actually_idle(full_lines):
-            logger.debug(
-                f"Chat {chat_id}: overriding WORKING -> IDLE (last line is idle)"
-            )
+            # Detect agent state for typing indicator and error handling
+            # Use detect_state(project) which uses wire.jsonl for kimi-code sessions
+            # for accurate state detection instead of stale tmux pane text.
+            # OPTIMIZATION: Only read wire.jsonl when we might need to send something.
+            # When idle with no pending message, skip the expensive wire read and
+            # use tmux-based detection only. The wire file grows unbounded (contains
+            # all tool outputs) and reading it every 3s causes excessive I/O.
             agent_working = False
-
-        # Typing safety timeout: force-stop after _MAX_TYPING_DURATION seconds
-        timed_out = (
-            chat.typing_start and time.time() - chat.typing_start > _MAX_TYPING_DURATION
-        )
-        if timed_out:
-            logger.debug(
-                f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
-            )
-            chat.waiting_since = None
-            chat.typing_start = None
-
-        should_type = chat.waiting_since or agent_working
-        if should_type and time.time() - chat.last_typing > 4:
-            if chat.typing_start is None:
-                chat.typing_start = time.time()
-            # Suppress typing if we've been at it too long (prevents stuck indicator)
-            if time.time() - chat.typing_start <= _MAX_TYPING_DURATION:
+            if chat.waiting_since or not self._is_agent_actually_idle(full_lines):
                 try:
-                    await self.bot.send_chat_action(chat_id, "typing")
-                    chat.last_typing = time.time()
+                    agent_state = await loop.run_in_executor(
+                        None, detect_state, chat.project
+                    )
+                    agent_working = agent_state == AgentState.WORKING
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
-                    pass  # Ignore typing errors
-        elif not should_type:
-            chat.typing_start = None
+                    # Fallback to tmux-based detection if wire read fails
+                    agent_working = detect_state_from_lines(full_lines) == AgentState.WORKING
+            else:
+                # Agent is idle at prompt, no pending message — skip wire read
+                agent_working = False
+                _vdebug(
+                    f"Chat {chat_id}: skipping wire read, agent idle with no pending message"
+                )
 
-        # Error detection only when we sent the message and it's idle after 30s
-        # Use wire-based state for consistency with agent_working flag
-        if chat.waiting_since:
-            elapsed = time.time() - chat.waiting_since
-            if elapsed > 30 and not agent_working:
-                # Diagnose the specific issue
-                error_msg = self._diagnose_session_issue(chat.project, full_lines)
-                logger.warning(f"Chat {chat_id}: {error_msg}")
-                try:
-                    await self.bot.send_message(chat_id, error_msg)
-                except Exception as e:
-                    logger.error(f"Failed to send warning to {chat_id}: {e}")
-                chat.waiting_since = None  # Clear to prevent spam
+            now = time.time()
 
-        # Check for files created by the agent (do this before early returns)
-        # Also check wire output for file mentions that tmux might not show yet
-        await self._send_files_if_any(chat_id, chat, full_lines)
-        try:
-            wire_lines = get_latest_response(chat.project, agent=chat.agent)
-            if wire_lines:
-                await self._send_files_if_any(chat_id, chat, wire_lines)
-        except Exception:
-            pass
-
-        # Use get_latest_response for wire.jsonl-aware extraction (kimi-code)
-        # Falls back to tmux capture + cleaning for other agents or when wire
-        # returns empty (e.g. wire format mismatch or user typed in tmux directly)
-        try:
-            cleaned = get_latest_response(chat.project, agent=chat.agent)
-        except Exception:
-            cleaned = []
-
-        # Skip extraction when agent is idle and no pending message — prevents
-        # user typing from leaking into Telegram when there's nothing to send.
-        # Exception: if wire produced a response (e.g. user typed directly in tmux),
-        # we still want to deliver it.
-        if not cleaned and not agent_working and chat.waiting_since is None:
-            return
-
-        if not cleaned:
-            # Wire file may exist but use an unsupported format, or this is a
-            # non-kimi agent — fall back to tmux extraction.
-            try:
-                cleaned = extract_since_last_input(full_lines, agent=chat.agent)
-            except Exception:
-                cleaned = []
-        dedup = get_dedup()
-        new_cleaned = []
-        for line in cleaned:
-            if dedup.check_and_add(chat.project, line):
-                new_cleaned.append(line)
-        cleaned = new_cleaned
-
-        # If agent is idle and there's nothing new to send, clear waiting state
-        # so the typing indicator stops instead of being stuck for 30s
-        if not agent_working and chat.waiting_since is not None and not cleaned:
-            logger.debug(
-                f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
-            )
-            chat.waiting_since = None
-            chat.typing_start = None
-            return
-
-        if not cleaned:
-            return
-
-        text = format_for_telegram(cleaned)
-
-        if not text:
-            # Same fix: if formatted output is empty and agent is idle, stop typing
-            if not agent_working and chat.waiting_since is not None:
+            # Override: if the last line shows the agent is actually idle,
+            # don't trust stale spinner/tool-call detection in the window above
+            if agent_working and self._is_agent_actually_idle(full_lines):
                 logger.debug(
-                    f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
+                    f"Chat {chat_id}: overriding WORKING -> IDLE (last line is idle)"
+                )
+                agent_working = False
+
+            # Typing safety timeout: force-stop after _MAX_TYPING_DURATION seconds
+            timed_out = (
+                chat.typing_start and now - chat.typing_start > _MAX_TYPING_DURATION
+            )
+            if timed_out:
+                logger.debug(
+                    f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
                 )
                 chat.waiting_since = None
-            return
+                chat.typing_start = None
 
-        # Rate limiting: prevent spam and Telegram rate-limit blocks
-        now = time.time()
-        if now - chat.last_message < 2:
-            logger.debug(f"Rate limited chat {chat_id}: skipping message")
-            # Clear waiting state if agent is idle so typing doesn't get stuck
-            if not agent_working and chat.waiting_since is not None:
+            should_type = chat.waiting_since or agent_working
+            if should_type and now - chat.last_typing > 4:
+                if chat.typing_start is None:
+                    chat.typing_start = now
+                # Suppress typing if we've been at it too long (prevents stuck indicator)
+                if now - chat.typing_start <= _MAX_TYPING_DURATION:
+                    try:
+                        await self.bot.send_chat_action(chat_id, "typing")
+                        chat.last_typing = now
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass  # Ignore typing errors
+            elif not should_type:
+                chat.typing_start = None
+
+            # Error detection only when we sent the message and it's idle after 30s
+            # Use wire-based state for consistency with agent_working flag
+            if chat.waiting_since:
+                elapsed = now - chat.waiting_since
+                if elapsed > 30 and not agent_working:
+                    # Diagnose the specific issue
+                    error_msg = self._diagnose_session_issue(chat.project, full_lines)
+                    logger.warning(f"Chat {chat_id}: {error_msg}")
+                    try:
+                        await self.bot.send_message(chat_id, error_msg)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(f"Failed to send warning to {chat_id}: {e}")
+                    chat.waiting_since = None  # Clear to prevent spam
+
+            # Extract response once and reuse for both file detection and sending.
+            # Try incremental wire reader first, then gateway wire, then tmux fallback.
+            # OPTIMIZATION: Only attempt wire extraction when agent is working or
+            # we have a pending message. When idle with nothing pending, skip the
+            # expensive wire read entirely.
+            cleaned: list[str] = []
+            if agent_working or chat.waiting_since is not None:
+                # Try kimi-code wire with incremental tail reader (avoids re-reading
+                # the entire growing file every poll)
+                try:
+                    wire_path = await loop.run_in_executor(
+                        None, _find_kimi_wire_path, chat.project
+                    )
+                    if wire_path is not None:
+                        cleaned = await loop.run_in_executor(
+                            None, _extract_kimi_wire_text, wire_path
+                        )
+                        if cleaned:
+                            _vdebug(
+                                f"Chat {chat_id}: extracted {len(cleaned)} lines from kimi wire (tail)"
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    _vdebug(f"Chat {chat_id}: kimi wire tail read failed: {e}")
+
+                # Fallback to gg-core's full wire read (handles edge cases)
+                if not cleaned:
+                    try:
+                        cleaned = await loop.run_in_executor(
+                            None, lambda: get_latest_response(chat.project, agent=chat.agent)
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        cleaned = []
+
+                # Fallback to gateway wire format
+                if not cleaned:
+                    try:
+                        wire_path = await loop.run_in_executor(
+                            None, _find_gateway_wire_path, chat.project
+                        )
+                        if wire_path is not None:
+                            cleaned = await loop.run_in_executor(
+                                None, _extract_gateway_wire_text, wire_path
+                            )
+                            if cleaned:
+                                _vdebug(
+                                    f"Chat {chat_id}: extracted {len(cleaned)} lines from gateway wire"
+                                )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        _vdebug(f"Chat {chat_id}: gateway wire extraction failed: {e}")
+
+                # Fallback to tmux extraction only when we have a pending message
+                # or the agent is working. Skip when idle with no pending message
+                # to prevent unnecessary tmux capture processing every poll cycle.
+                if not cleaned and chat.waiting_since is not None:
+                    try:
+                        cleaned = await loop.run_in_executor(
+                            None, extract_since_last_input, full_lines, chat.agent
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        cleaned = []
+            else:
+                # Agent is idle at prompt, no pending message — skip ALL extraction
+                _vdebug(
+                    f"Chat {chat_id}: skipping all extraction, agent idle with no pending message"
+                )
+            dedup = get_dedup()
+            new_cleaned = []
+            for line in cleaned:
+                if dedup.check_and_add(chat.project, line):
+                    new_cleaned.append(line)
+            cleaned = new_cleaned
+
+            # Check for files created by the agent. Use full tmux output for
+            # detection since file paths may be in raw output not captured by
+            # wire extraction. Only check when we have content or are waiting.
+            if cleaned or chat.waiting_since is not None:
+                await self._send_files_if_any(chat_id, chat, full_lines)
+
+            # If agent is idle and there's nothing new to send, clear waiting state
+            # so the typing indicator stops instead of being stuck for 30s
+            if not agent_working and chat.waiting_since is not None and not cleaned:
+                logger.debug(
+                    f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
+                )
                 chat.waiting_since = None
                 chat.typing_start = None
-            return
+                return
 
-        try:
-            await self.bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                disable_web_page_preview=True,
-            )
-            chat.last_message = now
-            chat.messages_sent += 1
-            logger.debug(f"Sent to chat {chat_id}: {text[:50]}")
-            # Clear waiting state when we get a response
-            chat.waiting_since = None
-            chat.typing_start = None
-        except Exception as e:
-            logger.error(f"Failed to send to {chat_id}: {e}")
-            chat.errors_seen += 1
-            # Clear waiting state on send failure to prevent stuck typing indicator
-            if not agent_working:
+            if not cleaned:
+                return
+
+            text = format_for_telegram(cleaned)
+
+            if not text:
+                # Same fix: if formatted output is empty and agent is idle, stop typing
+                if not agent_working and chat.waiting_since is not None:
+                    logger.debug(
+                        f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
+                    )
+                    chat.waiting_since = None
+                return
+
+            # Rate limiting: prevent spam and Telegram rate-limit blocks
+            now = time.time()
+            if now - chat.last_message < 2:
+                _vdebug(f"Rate limited chat {chat_id}: skipping message")
+                # Clear waiting state if agent is idle so typing doesn't get stuck
+                if not agent_working and chat.waiting_since is not None:
+                    chat.waiting_since = None
+                    chat.typing_start = None
+                return
+
+            try:
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    disable_web_page_preview=True,
+                )
+                chat.last_message = now
+                chat.messages_sent += 1
+                _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
+                # Clear waiting state when we get a response
                 chat.waiting_since = None
                 chat.typing_start = None
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Failed to send to {chat_id}: {e}")
+                chat.errors_seen += 1
+                # Clear waiting state on send failure to prevent stuck typing indicator
+                if not agent_working:
+                    chat.waiting_since = None
+                    chat.typing_start = None
 
     async def _send_files_if_any(
         self, chat_id: int, chat: ChatState, lines: list[str]
     ) -> None:
         """Detect and send files created by the agent."""
-        project_path = get_project_path(chat.project)
+        loop = asyncio.get_running_loop()
+        project_path = await loop.run_in_executor(None, get_project_path, chat.project)
         if project_path is None:
-            logger.debug(f"No project path for {chat.project}, skipping file detection")
+            _vdebug(f"No project path for {chat.project}, skipping file detection")
             return
 
-        files = detect_created_files(lines, project_path)
-        logger.debug(f"File detection for {chat.project}: found {len(files)} files")
+        files = await loop.run_in_executor(
+            None, detect_created_files, lines, project_path
+        )
+        _vdebug(f"File detection for {chat.project}: found {len(files)} files")
         if not files:
             return
 
@@ -759,23 +1240,21 @@ class TelegramAdapter:
 
             try:
                 logger.info(f"Sending file to chat {chat_id}: {file_path.name}")
-                with open(file_path, "rb") as f:
-                    await self.bot.send_document(  # type: ignore[union-attr]
-                        chat_id=chat_id,
-                        document=f,
-                        caption=f"📎 {file_path.name}",
-                    )
+                data = await loop.run_in_executor(None, file_path.read_bytes)
+                await self.bot.send_document(  # type: ignore[union-attr]
+                    chat_id=chat_id,
+                    document=data,
+                    caption=f"📎 {file_path.name}",
+                )
                 chat.mark_file_sent(file_key)
                 chat.last_message = time.time()
             except FileNotFoundError:
                 logger.warning(f"File disappeared before sending: {file_path}")
                 chat.mark_file_sent(file_key)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
-
-    def _send_to_tmux(self, project: str, message: str) -> bool:
-        """Send message to tmux session."""
-        return send_to_tmux(project, message)  # type: ignore[no-any-return]
 
     def _diagnose_session_issue(self, project: str, lines: list[str]) -> str:
         """Diagnose why session is not responding and return specific message."""
@@ -832,9 +1311,10 @@ class TelegramAdapter:
         """Handle /start command."""
         assert update.effective_chat is not None
         chat_id = update.effective_chat.id
-        self.get_chat(chat_id)
+        chat = self.get_chat(chat_id)
+        await self._seed_dedup(chat)
 
-        project = self.get_chat(chat_id).project
+        project = chat.project
         assert update.message is not None
 
         await update.message.reply_text(
@@ -903,36 +1383,39 @@ class TelegramAdapter:
         args = context.args
         assert update.message is not None
 
-        if not args:
-            await update.message.reply_text(
-                f"Usage: `/{command} <project_name>`\nExample: `/{command} myproject`",
-                parse_mode="Markdown",
-            )
-            return
+        # Serialize per-chat access to prevent races between handlers and poll
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            if not args:
+                await update.message.reply_text(
+                    f"Usage: `/{command} <project_name>`\nExample: `/{command} myproject`",
+                    parse_mode="Markdown",
+                )
+                return
 
-        project = args[0]
+            project = args[0]
 
-        try:
-            validate_project(project)
-        except Exception:
-            await update.message.reply_text(
-                f"Invalid project name: `{project}`",
-                parse_mode="Markdown",
-            )
-            return
+            try:
+                validate_project(project)
+            except Exception:
+                await update.message.reply_text(
+                    f"Invalid project name: `{project}`",
+                    parse_mode="Markdown",
+                )
+                return
 
-        # Notify user that we're starting (session start can take ~5-10s)
-        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+            # Notify user that we're starting (session start can take ~5-10s)
+            await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
-        started, error = await self._ensure_session(project)
-        if error:
-            await update.message.reply_text(
-                f"❌ Failed to start `{project}`:\n{error}",
-                parse_mode="Markdown",
-            )
-            return
+            started, error = await self._ensure_session(project)
+            if error:
+                await update.message.reply_text(
+                    f"❌ Failed to start `{project}`:\n{error}",
+                    parse_mode="Markdown",
+                )
+                return
 
-        self.set_chat_project(chat_id, project)
+            await self.set_chat_project(chat_id, project)
 
         if started:
             await update.message.reply_text(
@@ -952,8 +1435,9 @@ class TelegramAdapter:
         current = self.get_chat(chat_id).project
         assert update.message is not None
 
+        loop = asyncio.get_running_loop()
         try:
-            projects = list_sessions()
+            projects = await loop.run_in_executor(None, list_sessions)
         except Exception as e:
             logger.debug(f"Failed to list sessions: {e}")
             projects = []
@@ -1007,7 +1491,8 @@ class TelegramAdapter:
         chat = self.get_chat(chat_id)
         assert update.message is not None
 
-        project_path = get_project_path(chat.project)
+        loop = asyncio.get_running_loop()
+        project_path = await loop.run_in_executor(None, get_project_path, chat.project)
         if project_path is None:
             await update.message.reply_text(
                 f"❌ Cannot find project directory for `{chat.project}`."
@@ -1015,6 +1500,16 @@ class TelegramAdapter:
             return
 
         resolved_project = project_path.resolve()
+
+        # Constrain project path to home directory
+        home = Path.home().resolve()
+        try:
+            resolved_project.relative_to(home)
+        except ValueError:
+            await update.message.reply_text(
+                "🚫 Project directory is outside home directory."
+            )
+            return
 
         args = context.args or []
         if args:
@@ -1046,7 +1541,6 @@ class TelegramAdapter:
                     )
                     continue
                 # Security scan
-                loop = asyncio.get_running_loop()
                 try:
                     await loop.run_in_executor(None, scan_file, file_path)
                 except ScanError as e:
@@ -1056,33 +1550,37 @@ class TelegramAdapter:
                 # Send
                 try:
                     logger.info(f"Sending file to chat {chat_id}: {file_path.name}")
-                    with open(file_path, "rb") as f:
-                        await update.message.reply_document(
-                            document=f,
-                            caption=f"📎 {file_path.name}",
-                        )
+                    data = await loop.run_in_executor(None, file_path.read_bytes)
+                    await update.message.reply_document(
+                        document=data,
+                        caption=f"📎 {file_path.name}",
+                    )
                     chat.mark_file_sent(str(file_path))
                 except Exception as e:
                     logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
                     await update.message.reply_text(f"⚠️ Failed to send `{name}`")
             return
 
-        # No args — list files
-        try:
-            all_entries = list(project_path.iterdir())
-        except OSError as e:
-            await update.message.reply_text(f"❌ Cannot read directory: {e}")
-            return
-
-        files: list[Path] = []
-        for p in all_entries:
+        # No args — list files (filter hidden and sensitive)
+        def _list_files(path: Path) -> list[Path]:
+            _sensitive_names = frozenset({".git", ".ssh", ".gnupg", ".env", ".agents"})
+            files: list[Path] = []
             try:
-                if p.is_file() and not p.is_symlink():
-                    files.append(p)
+                all_entries = list(path.iterdir())
             except OSError:
-                continue
+                return files
+            for p in all_entries:
+                try:
+                    if p.is_file() and not p.is_symlink():
+                        if p.name.startswith(".") or p.name in _sensitive_names:
+                            continue
+                        files.append(p)
+                except OSError:
+                    continue
+            files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return files
 
-        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        files = await loop.run_in_executor(None, _list_files, project_path)
 
         if not files:
             await update.message.reply_text(
@@ -1102,7 +1600,9 @@ class TelegramAdapter:
                     size_str = f"{size} B"
             except OSError:
                 size_str = "?"
-            lines.append(f"  • `{file_path.name}` ({size_str})")
+            # Escape backticks in filenames to avoid breaking Markdown
+            safe_name = file_path.name.replace("`", "'")
+            lines.append(f"  • `{safe_name}` ({size_str})")
         if len(files) > 20:
             lines.append(f"  ... and {len(files) - 20} more")
         lines.append("\nSend `/files <filename>` to download one.")
@@ -1165,27 +1665,40 @@ class TelegramAdapter:
             )
             return
 
-        project_path = get_project_path(project)
+        loop = asyncio.get_running_loop()
+        project_path = await loop.run_in_executor(None, get_project_path, project)
         if project_path is None:
             await update.message.reply_text(
                 f"❌ Cannot find session `{project}`. Start it first with `/switch {project}`."
             )
             return
 
-        dest_path = project_path / file_name
-        # Resolve collisions
-        counter = 1
-        stem = Path(file_name).stem
-        suffix = Path(file_name).suffix
-        while dest_path.exists():
-            dest_path = project_path / f"{stem}_{counter}{suffix}"
-            counter += 1
+        # Constrain upload path to home directory
+        home = Path.home().resolve()
+        try:
+            project_path.resolve().relative_to(home)
+        except ValueError:
+            await update.message.reply_text(
+                "🚫 Project directory is outside home directory."
+            )
+            return
+
+        # Atomic file creation using tempfile to avoid TOCTOU race
+        fd, tmp_path = tempfile.mkstemp(
+            dir=project_path,
+            prefix=Path(file_name).stem + "_",
+            suffix=Path(file_name).suffix,
+        )
+        os.close(fd)
+        dest_path = Path(tmp_path)
 
         try:
             file = await context.bot.get_file(document.file_id)
             await file.download_to_drive(dest_path)
         except Exception as e:
             logger.error(f"Failed to download file for chat {chat_id}: {e}")
+            with suppress(OSError):
+                dest_path.unlink()
             await update.message.reply_text(
                 "❌ Failed to download file. Please try again."
             )
@@ -1205,6 +1718,21 @@ class TelegramAdapter:
             )
             return
 
+        # Rename tempfile to final sanitized name
+        final_path = project_path / file_name
+        counter = 1
+        stem = Path(file_name).stem
+        suffix = Path(file_name).suffix
+        while final_path.exists():
+            final_path = project_path / f"{stem}_{counter}{suffix}"
+            counter += 1
+        try:
+            dest_path.rename(final_path)
+            dest_path = final_path
+        except OSError:
+            # Keep tempfile name if rename fails
+            pass
+
         # Build tmux message: caption first (if any), then upload notification
         caption = update.message.caption
         parts: list[str] = []
@@ -1214,7 +1742,7 @@ class TelegramAdapter:
             )
         parts.append(f"📎 User uploaded file: {dest_path.name}")
         tmux_msg = "\n".join(parts)
-        success = self._send_to_tmux(project, tmux_msg)
+        success = await loop.run_in_executor(None, send_to_tmux, project, tmux_msg)
 
         if success:
             await update.message.reply_text(
@@ -1248,27 +1776,40 @@ class TelegramAdapter:
             )
             return
 
-        project_path = get_project_path(project)
+        loop = asyncio.get_running_loop()
+        project_path = await loop.run_in_executor(None, get_project_path, project)
         if project_path is None:
             await update.message.reply_text(
                 f"❌ Cannot find session `{project}`. Start it first with `/switch {project}`."
             )
             return
 
-        dest_path = project_path / file_name
-        # Resolve collisions (unlikely with timestamp+unique_id, but belt-and-suspenders)
-        counter = 1
-        stem = Path(file_name).stem
-        suffix = Path(file_name).suffix
-        while dest_path.exists():
-            dest_path = project_path / f"{stem}_{counter}{suffix}"
-            counter += 1
+        # Constrain upload path to home directory
+        home = Path.home().resolve()
+        try:
+            project_path.resolve().relative_to(home)
+        except ValueError:
+            await update.message.reply_text(
+                "🚫 Project directory is outside home directory."
+            )
+            return
+
+        # Atomic file creation using tempfile
+        fd, tmp_path = tempfile.mkstemp(
+            dir=project_path,
+            prefix=Path(file_name).stem + "_",
+            suffix=Path(file_name).suffix,
+        )
+        os.close(fd)
+        dest_path = Path(tmp_path)
 
         try:
             file = await context.bot.get_file(photo.file_id)
             await file.download_to_drive(dest_path)
         except Exception as e:
             logger.error(f"Failed to download photo for chat {chat_id}: {e}")
+            with suppress(OSError):
+                dest_path.unlink()
             await update.message.reply_text(
                 "❌ Failed to download photo. Please try again."
             )
@@ -1289,6 +1830,20 @@ class TelegramAdapter:
             )
             return
 
+        # Rename tempfile to final sanitized name
+        final_path = project_path / file_name
+        counter = 1
+        stem = Path(file_name).stem
+        suffix = Path(file_name).suffix
+        while final_path.exists():
+            final_path = project_path / f"{stem}_{counter}{suffix}"
+            counter += 1
+        try:
+            dest_path.rename(final_path)
+            dest_path = final_path
+        except OSError:
+            pass
+
         # Build tmux message: caption first (if any), then upload notification
         caption = update.message.caption
         parts: list[str] = []
@@ -1298,7 +1853,7 @@ class TelegramAdapter:
             )
         parts.append(f"📎 User uploaded a photo: {dest_path.name}")
         tmux_msg = "\n".join(parts)
-        success = self._send_to_tmux(project, tmux_msg)
+        success = await loop.run_in_executor(None, send_to_tmux, project, tmux_msg)
 
         if success:
             await update.message.reply_text(
@@ -1320,39 +1875,45 @@ class TelegramAdapter:
         chat = self.get_chat(chat_id)
         project = chat.project
 
-        logger.debug(f"Telegram message from {chat_id}: {text[:50]}")
+        # Serialize per-chat access to prevent races with poll loop
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            _vdebug(f"Telegram message from {chat_id}: {text[:50]}")
 
-        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+            await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
-        formatted = f"[Telegram:{chat_id}] {text}" if self.include_prefix else text
-        success = self._send_to_tmux(project, formatted)
+            formatted = f"[Telegram:{chat_id}] {text}" if self.include_prefix else text
+            loop = asyncio.get_running_loop()
+            success = await loop.run_in_executor(None, send_to_tmux, project, formatted)
 
-        if success:
-            logger.debug(f"Sent to tmux: {text[:50]}")
-            # Set waiting state for extended typing indicator
-            chat.waiting_since = time.time()
-            chat.last_typing = time.time()
-            chat.typing_start = time.time()
-        else:
-            logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
-            # Try to start the session and retry
-            started, error = await self._ensure_session(project)
-            if started and not error:
-                success = self._send_to_tmux(project, formatted)
-                if success:
-                    chat.waiting_since = time.time()
-                    chat.last_typing = time.time()
-                    chat.typing_start = time.time()
-                    await update.message.reply_text(
-                        f"✅ Started `{project}` and sent your message."
+            if success:
+                _vdebug(f"Sent to tmux: {text[:50]}")
+                # Set waiting state for extended typing indicator
+                chat.waiting_since = time.time()
+                chat.last_typing = time.time()
+                chat.typing_start = time.time()
+            else:
+                logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
+                # Try to start the session and retry
+                started, error = await self._ensure_session(project)
+                if started and not error:
+                    success = await loop.run_in_executor(
+                        None, send_to_tmux, project, formatted
                     )
-                    return
+                    if success:
+                        chat.waiting_since = time.time()
+                        chat.last_typing = time.time()
+                        chat.typing_start = time.time()
+                        await update.message.reply_text(
+                            f"✅ Started `{project}` and sent your message."
+                        )
+                        return
 
-            # Still failed — inform user
-            await update.message.reply_text(
-                "⚠️ Failed to send to AI session. The session may have stopped.\n\n"
-                f"Try: `/switch {project}` to start it, or `/projects` to check status."
-            )
+                # Still failed — inform user
+                await update.message.reply_text(
+                    "⚠️ Failed to send to AI session. The session may have stopped.\n\n"
+                    f"Try: `/switch {project}` to start it, or `/projects` to check status."
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1394,8 +1955,11 @@ async def run(token: str, default_project: str = "gg-manager") -> None:
         logger.info(f"Received signal {signum}, shutting down...")
         stop_event.set()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, _on_signal, sig)
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, _on_signal, sig)
+    except NotImplementedError:
+        logger.warning("Signal handlers not supported on this platform")
 
     try:
         await stop_event.wait()

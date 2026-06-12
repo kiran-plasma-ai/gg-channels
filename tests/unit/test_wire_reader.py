@@ -1,0 +1,287 @@
+"""Tests for WireTailReader incremental wire file reader."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from ggchannels.telegram.adapter import WireTailReader, _extract_kimi_wire_text, _get_wire_reader
+
+
+class TestWireTailReader:
+    """Test WireTailReader incremental reading and deduplication."""
+
+    def _make_wire_file(self, events: list[dict]) -> Path:
+        """Create a temporary wire.jsonl file with given events."""
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with open(fd, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        return Path(path)
+
+    def test_empty_file_returns_empty(self) -> None:
+        """Reading an empty file should return empty list."""
+        path = self._make_wire_file([])
+        reader = WireTailReader(path)
+        assert reader.read() == []
+
+    def test_reads_assistant_text(self) -> None:
+        """Should extract assistant text from finalized message."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi there!"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Hi there!"]
+
+    def test_second_read_returns_empty_if_no_new_content(self) -> None:
+        """Second read without new data should return empty."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi there!"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["Hi there!"]
+        assert reader.read() == []
+
+    def test_reads_new_appended_content(self) -> None:
+        """Should read newly appended content on second read."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "First"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["First"]
+
+        # Append new turn
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "again"}]}}) + "\n")
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Second"}]}}) + "\n")
+
+        assert reader.read() == ["Second"]
+
+    def test_prefers_finalized_over_live_parts(self) -> None:
+        """Should prefer finalized assistant messages over live generation chunks."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Li"}}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "ve"}}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Finalized"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Finalized"]
+
+    def test_falls_back_to_live_parts_when_no_finalized(self) -> None:
+        """Should fall back to live parts when no finalized message exists."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Live"}}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": " text"}}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Live", " text"]
+
+    def test_deduplicates_same_content(self) -> None:
+        """Should return empty if content hash hasn't changed."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Same"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["Same"]
+        # Re-read same file — should dedup
+        assert reader.read() == []
+
+    def test_detects_file_truncation(self) -> None:
+        """Should detect when file is truncated and reset."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Original"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["Original"]
+
+        # Truncate file and write new content
+        with open(path, "w") as f:
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "new"}]}}) + "\n")
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Truncated"}]}}) + "\n")
+
+        result = reader.read()
+        assert result == ["Truncated"]
+
+    def test_skips_malformed_lines(self) -> None:
+        """Should skip malformed JSON lines gracefully."""
+        fd, path_str = tempfile.mkstemp(suffix=".jsonl")
+        with open(fd, "w") as f:
+            f.write('{"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}}\n')
+            f.write("not json\n")
+            f.write('{"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Good"}]}}\n')
+        path = Path(path_str)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Good"]
+
+    def test_position_tracks_end_of_file(self) -> None:
+        """Position should track end of file after reading."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        reader.read()
+        assert reader._position > 0
+
+    def test_only_returns_after_last_user_message(self) -> None:
+        """Should only return assistant text after the last user message."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old"}]}},
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["New"]
+
+    def test_no_user_message_returns_all_visible(self) -> None:
+        """If no user message exists, should return all assistant text."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "No user"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["No user"]
+
+    def test_empty_assistant_content_returns_empty(self) -> None:
+        """Should return empty if assistant content is empty."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": []}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == []
+
+    def test_multiple_finalized_text_parts(self) -> None:
+        """Should collect all text parts from assistant content."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Part one. "},
+                {"type": "text", "text": "Part two."},
+            ]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Part one. ", "Part two."]
+
+    def test_content_hash_changes_with_new_text(self) -> None:
+        """Content hash should change when new text is appended."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "First"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        reader.read()
+        old_hash = reader._last_returned_hash
+
+        # Append new response
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "again"}]}}) + "\n")
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Second"}]}}) + "\n")
+
+        reader.read()
+        assert reader._last_returned_hash != old_hash
+
+    def test_file_disappeared_returns_empty(self) -> None:
+        """If file is deleted, should return empty and handle gracefully."""
+        path = self._make_wire_file([
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}},
+        ])
+        reader = WireTailReader(path)
+        reader.read()
+        path.unlink()
+        assert reader.read() == []
+
+    def test_get_wire_reader_caches_instance(self) -> None:
+        """_get_wire_reader should return the same instance for same path."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader1 = _get_wire_reader(path)
+        reader2 = _get_wire_reader(path)
+        assert reader1 is reader2
+
+    def test_extract_kimi_wire_text_integration(self) -> None:
+        """_extract_kimi_wire_text should work through the cache."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Integration test"}]}},
+        ]
+        path = self._make_wire_file(events)
+        result = _extract_kimi_wire_text(path)
+        assert result == ["Integration test"]
+        # Second call should return empty (already read)
+        assert _extract_kimi_wire_text(path) == []
+
+    def test_prunes_old_events_after_extraction(self) -> None:
+        """Should prune events before last user message to prevent memory leak."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old response"}]}},
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New response"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["New response"]
+        # After pruning, only events from the last user message onward remain
+        assert len(reader._events) == 2  # user + assistant
+        # The old user and assistant events should be gone
+        assert all(
+            event.get("message", {}).get("content", [{}])[0].get("text") != "first"
+            for event in reader._events
+        )
+
+    def test_pruning_preserves_correct_extraction(self) -> None:
+        """After pruning, subsequent reads should still work correctly."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
+            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["Old"]
+
+        # After pruning, _events should have 1 event (assistant, no user before it)
+        # because last_user_idx was -1 (no user found after pruning... wait,
+        # actually the user IS in the events, so last_user_idx would be 0
+        # after pruning since there's only one user message)
+        assert len(reader._events) <= 2
+
+        # Append a new turn
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}}) + "\n")
+            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New"}]}}) + "\n")
+
+        result = reader.read()
+        assert result == ["New"]

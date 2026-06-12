@@ -50,7 +50,7 @@ def _get_agent_pane(project: str) -> libtmux.Pane | None:
     if not windows:
         return None
 
-    window = sorted(windows, key=lambda w: int(w.window_index))[0]
+    window = sorted(windows, key=lambda w: int(w.window_index or 0))[0]
     panes = list(window.panes)
     if not panes:
         return None

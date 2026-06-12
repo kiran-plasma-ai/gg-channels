@@ -88,15 +88,26 @@ class TestSwitchBehavior:
         assert chat.agent == "kimi"
         assert 123 in adapter.chats
 
-    def test_get_chat_seeds_dedup_with_existing_pane_content(self, fresh_adapter):
-        """get_chat seeds dedup with existing pane so it's not re-sent."""
+    def test_get_chat_creates_state_without_blocking_io(self, fresh_adapter):
+        """get_chat creates state without doing blocking I/O."""
         adapter, mocks = fresh_adapter
-        # get_latest_response is now used for dedup seeding (wire-aware)
+        chat = adapter.get_chat(123)
+
+        assert chat.chat_id == 123
+        assert chat.project == "gg-voice"
+        # Dedup seeding is now async via _seed_dedup, not in get_chat
+        mocks["dedup"].check_and_add.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_seed_dedup_seeds_with_wire_response(self, fresh_adapter):
+        """_seed_dedup seeds dedup with wire response."""
+        adapter, mocks = fresh_adapter
         with patch(
             "ggchannels.telegram.adapter.get_latest_response",
             return_value=["existing1", "existing2"],
         ):
-            adapter.get_chat(123)
+            chat = adapter.get_chat(123)
+            await adapter._seed_dedup(chat)
 
         assert mocks["dedup"].check_and_add.call_count == 2
         calls = mocks["dedup"].check_and_add.call_args_list
@@ -117,27 +128,29 @@ class TestSwitchBehavior:
 
         assert chat1 is chat2
 
-    def test_set_chat_project_switches_project(self, fresh_adapter):
+    @pytest.mark.anyio
+    async def test_set_chat_project_switches_project(self, fresh_adapter):
         """set_chat_project switches chat to new project."""
         adapter, mocks = fresh_adapter
         mocks["capture_tmux"].return_value = []
         mocks["extract_since_last_input"].return_value = []
 
         adapter.get_chat(123)
-        adapter.set_chat_project(123, "gg-manager")
+        await adapter.set_chat_project(123, "gg-manager")
 
         chat = adapter.chats[123]
         assert chat.project == "gg-manager"
         assert chat.last_capture_index == 0
 
-    def test_set_chat_project_switches_agent(self, fresh_adapter):
+    @pytest.mark.anyio
+    async def test_set_chat_project_switches_agent(self, fresh_adapter):
         """set_chat_project updates agent to match new project."""
         adapter, mocks = fresh_adapter
         mocks["capture_tmux"].return_value = []
         mocks["extract_since_last_input"].return_value = []
 
         adapter.get_chat(123)
-        adapter.set_chat_project(123, "gg-manager")
+        await adapter.set_chat_project(123, "gg-manager")
 
         assert adapter.chats[123].agent == "kimi"
 
@@ -227,7 +240,7 @@ class TestSwitchBehavior:
         mocks["extract_since_last_input"].return_value = []
 
         adapter.get_chat(123)
-        adapter.set_chat_project(123, "gg-manager")
+        await adapter.set_chat_project(123, "gg-manager")
 
         update = MagicMock()
         update.effective_chat = MagicMock(id=123)
@@ -317,7 +330,7 @@ class TestDedupPerProject:
         mock_dedup.check_and_add.reset_mock()
 
         # Switch to gg-manager
-        adapter.set_chat_project(123, "gg-manager")
+        await adapter.set_chat_project(123, "gg-manager")
 
         capture.return_value = ["new response"]
         get_latest.return_value = ["new response"]
@@ -350,7 +363,7 @@ class TestDedupPerProject:
         mock_dedup.check_and_add.reset_mock()
 
         # User switches to gg-manager
-        adapter.set_chat_project(123, "gg-manager")
+        await adapter.set_chat_project(123, "gg-manager")
 
         # Agent responds in gg-manager
         capture.return_value = ["agent: working on task"]
@@ -413,7 +426,7 @@ class TestSendToTmux:
         mock_send.return_value = True
 
         adapter.get_chat(456)
-        adapter.set_chat_project(456, "gg-manager")
+        await adapter.set_chat_project(456, "gg-manager")  # async now
 
         update = MagicMock()
         update.effective_chat = MagicMock(id=456)
@@ -473,7 +486,10 @@ class TestFileUpload:
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
             ),
             patch("ggchannels.telegram.adapter.scan_file"),  # Mock security scan
-            patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
+            patch(
+                "ggchannels.telegram.adapter.list_sessions",
+                return_value=["gg-manager", "gg-voice"],
+            ),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
 
@@ -550,8 +566,9 @@ class TestFileUpload:
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
 
-        with patch(
-            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        with (
+            patch("ggchannels.core.get_project_path", return_value=tmp_path),
+            patch("ggchannels.core.send_to_tmux", mock_send),
         ):
             mock_file = AsyncMock()
             mock_file.download_to_drive = AsyncMock()
@@ -574,7 +591,7 @@ class TestFileUpload:
             context.bot.get_file.assert_called_once_with("file1")
             mock_file.download_to_drive.assert_called_once()
             mock_send.assert_called_once()
-            assert "code.py" in mock_send.call_args[0][1]
+            assert "uploaded file" in mock_send.call_args[0][1]
             update.message.reply_text.assert_called_once()
 
     @pytest.mark.asyncio
@@ -585,8 +602,9 @@ class TestFileUpload:
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
 
-        with patch(
-            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        with (
+            patch("ggchannels.core.get_project_path", return_value=tmp_path),
+            patch("ggchannels.core.send_to_tmux", mock_send),
         ):
             mock_file = AsyncMock()
             mock_file.download_to_drive = AsyncMock()
@@ -619,8 +637,9 @@ class TestFileUpload:
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
 
-        with patch(
-            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        with (
+            patch("ggchannels.core.get_project_path", return_value=tmp_path),
+            patch("ggchannels.core.send_to_tmux", mock_send),
         ):
             mock_file = AsyncMock()
             mock_file.download_to_drive = AsyncMock()
@@ -644,7 +663,7 @@ class TestFileUpload:
             mock_send.assert_called_once()
             sent_msg = mock_send.call_args[0][1]
             assert "fix this bug" in sent_msg
-            assert "code.py" in sent_msg
+            assert "uploaded file" in sent_msg
 
     @pytest.mark.asyncio
     async def test_handle_photo_with_caption_sends_caption_to_tmux(
@@ -654,8 +673,9 @@ class TestFileUpload:
         adapter, mock_send = adapter_with_upload
         adapter.get_chat(123)
 
-        with patch(
-            "ggchannels.telegram.adapter.get_project_path", return_value=tmp_path
+        with (
+            patch("ggchannels.core.get_project_path", return_value=tmp_path),
+            patch("ggchannels.core.send_to_tmux", mock_send),
         ):
             mock_file = AsyncMock()
             mock_file.download_to_drive = AsyncMock()

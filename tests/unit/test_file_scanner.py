@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -137,7 +138,7 @@ class TestClamAV:
 
 
 class TestMaldet:
-    """maldet scan behavior."""
+    """maldet scan behavior (now opt-in via env var)."""
 
     def test_maldet_malware_hit_blocks(self, tmp_path: Path) -> None:
         file_path = tmp_path / "suspicious.txt"
@@ -152,6 +153,7 @@ class TestMaldet:
         maldet_result.stdout = "Malware hit found"
 
         with (
+            patch.dict(os.environ, {"GG_MALDET_ENABLED": "true"}),
             patch("subprocess.run", side_effect=[clamav_result, maldet_result]),
             pytest.raises(ScanError, match="Malware detected by maldet"),
         ):
@@ -164,9 +166,12 @@ class TestMaldet:
         clamav_result = MagicMock()
         clamav_result.returncode = 0
 
-        with patch(
-            "subprocess.run",
-            side_effect=[clamav_result, FileNotFoundError("maldet")],
+        with (
+            patch.dict(os.environ, {"GG_MALDET_ENABLED": "true"}),
+            patch(
+                "subprocess.run",
+                side_effect=[clamav_result, FileNotFoundError("maldet")],
+            ),
         ):
             scan_file(file_path)  # Should not raise
 
