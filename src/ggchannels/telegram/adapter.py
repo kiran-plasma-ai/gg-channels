@@ -368,8 +368,6 @@ def _detect_wire_state(project: str) -> AgentState:
     This avoids reading the entire growing wire.jsonl every poll.
     """
     wire_path = _find_kimi_wire_path(project)
-    if wire_path is None:
-        wire_path = _find_gateway_wire_path(project)
 
     if wire_path is not None and wire_path.exists():
         reader = _get_wire_state_reader(wire_path)
@@ -424,144 +422,6 @@ def _extract_kimi_wire_text(wire_path: Path) -> list[str]:
     """Extract latest assistant text using incremental wire reader."""
     reader = _get_wire_reader(wire_path)
     return reader.read()
-
-
-# ---------------------------------------------------------------------------
-# Gateway wire.jsonl parser (newer kimi-code format)
-# ---------------------------------------------------------------------------
-
-
-def _find_gateway_wire_path(project: str) -> Path | None:
-    """Find the active wire.jsonl for gateway kimi-code sessions.
-
-    Gateway stores wire at ~/.kimi/sessions/<md5(working_dir)>/<project>/wire.jsonl.
-    The session directory name is the md5 hash of the working directory path
-    (e.g. ~/project → 51c5c9a1fa5e82616162368456b1c4ae).
-
-    Uses the actual tmux pane working directory for the hash computation,
-    falling back to ~/project if the tmux session is not running.
-    """
-    base = Path.home() / ".kimi" / "sessions"
-    if not base.exists():
-        return None
-
-    # Use actual working directory from tmux for accurate hash
-    try:
-        project_path = get_project_path(project)
-    except Exception:
-        project_path = None
-
-    if project_path:
-        expected_hash = hashlib.md5(str(project_path).encode()).hexdigest()
-        expected_dir = base / expected_hash / project
-        wire = expected_dir / "wire.jsonl"
-        if wire.exists():
-            return wire
-
-    # Fallback to home-based assumption
-    working_dir = str(Path.home() / project)
-    expected_hash = hashlib.md5(working_dir.encode()).hexdigest()
-    expected_dir = base / expected_hash / project
-    wire = expected_dir / "wire.jsonl"
-    if wire.exists():
-        return wire
-
-    # Last resort: scan all session directories (handles non-standard working dirs)
-    candidates: list[Path] = []
-    for d in base.iterdir():
-        if d.is_dir():
-            w = d / project / "wire.jsonl"
-            if w.exists():
-                candidates.append(w)
-    if not candidates:
-        return None
-    return max(candidates, key=lambda p: p.stat().st_mtime)
-
-
-def _extract_gateway_wire_text(wire_path: Path) -> list[str]:
-    """Extract latest assistant response from gateway wire.jsonl.
-
-    Gateway format uses TurnBegin/ContentPart/TurnEnd events:
-    - TurnBegin with user_input (list of {type: "text", text: ...}) = user turn
-    - TurnBegin with NO user_input = agent turn
-    - ContentPart with payload.type="text" and payload.text = agent text
-    - TurnEnd = end of turn
-
-    Returns text parts from the most recent agent turn.
-    """
-    events: list[dict] = []
-    with open(wire_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-
-    if not events:
-        return []
-
-    # Find the last TurnBegin with dict user_input (last user message)
-    last_user_idx = -1
-    for i, event in enumerate(events):
-        msg = event.get("message", {})
-        if not isinstance(msg, dict):
-            continue
-        if msg.get("type") != "TurnBegin":
-            continue
-        payload = msg.get("payload", {})
-        ui = payload.get("user_input", [])
-        if (
-            ui
-            and isinstance(ui, list)
-            and len(ui) > 0
-            and isinstance(ui[0], dict)
-            and ui[0].get("type") == "text"
-        ):
-            last_user_idx = i
-
-    if last_user_idx < 0:
-        return []
-
-    # Collect ContentPart texts from the agent turn after last user.
-    # Track whether we're inside an agent turn to avoid collecting tool
-    # outputs from intermediate turns.
-    parts: list[str] = []
-    in_agent_turn = False
-    for event in events[last_user_idx + 1 :]:
-        msg = event.get("message", {})
-        if not isinstance(msg, dict):
-            continue
-        msg_type = msg.get("type")
-        if msg_type == "TurnBegin":
-            payload = msg.get("payload", {})
-            ui = payload.get("user_input", [])
-            if (
-                ui
-                and isinstance(ui, list)
-                and len(ui) > 0
-                and isinstance(ui[0], dict)
-                and ui[0].get("type") == "text"
-            ):
-                break  # New user turn
-            # First TurnBegin without user_input after a user turn starts
-            # the agent turn. Subsequent ones are ignored.
-            if not in_agent_turn:
-                in_agent_turn = True
-            continue
-        if msg_type == "TurnEnd":
-            # End of agent turn — stop collecting
-            break
-        if msg_type == "ContentPart" and in_agent_turn:
-            payload = msg.get("payload", {})
-            if payload.get("type") == "text":
-                text = payload.get("text", "")
-                if text and text.strip():
-                    parts.append(text)
-
-    return parts
 
 
 # ---------------------------------------------------------------------------
@@ -1218,26 +1078,6 @@ class TelegramAdapter:
                     raise
                 except Exception as e:
                     _vdebug(f"Chat {chat_id}: kimi wire tail read failed: {e}")
-
-                # Fallback to gateway wire format
-                if not cleaned:
-                    try:
-                        wire_path = await loop.run_in_executor(
-                            None, _find_gateway_wire_path, chat.project
-                        )
-                        if wire_path is not None:
-                            cleaned = await loop.run_in_executor(
-                                None, _extract_gateway_wire_text, wire_path
-                            )
-                            if cleaned:
-                                extraction_source = "gateway-wire"
-                                _vdebug(
-                                    f"Chat {chat_id}: extracted {len(cleaned)} lines from gateway wire"
-                                )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        _vdebug(f"Chat {chat_id}: gateway wire extraction failed: {e}")
 
                 # Fallback to tmux extraction only when we have a pending message
                 # and no wire source produced content. This fallback is a last resort
