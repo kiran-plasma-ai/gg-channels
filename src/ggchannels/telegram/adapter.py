@@ -655,6 +655,11 @@ class TelegramAdapter:
         # Per-chat state; user sends messages to register their chat_id
         self.chats: dict[int, ChatState] = {}
 
+        # Chat IDs restored from disk that need dedup seeding on first poll.
+        # This prevents old wire/tmux content from being sent as "new" after
+        # a restart (the in-memory dedup and wire reader caches are empty).
+        self._chats_needing_dedup_seed: set[int] = set()
+
         # Load persisted chat-project mappings from previous runs
         self._load_chats()
 
@@ -688,6 +693,7 @@ class TelegramAdapter:
                 try:
                     chat = ChatState.from_dict(item)
                     self.chats[chat.chat_id] = chat
+                    self._chats_needing_dedup_seed.add(chat.chat_id)
                 except Exception as e:
                     logger.warning(f"Failed to load chat state item: {e}")
             if self.chats:
@@ -1021,6 +1027,18 @@ class TelegramAdapter:
         # Serialize per-chat access to prevent races between poll and handlers
         lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
         async with lock:
+            # If this chat was restored from disk, seed dedup with current content
+            # so old wire/tmux output isn't sent as "new" on first poll after restart.
+            if chat_id in self._chats_needing_dedup_seed:
+                self._chats_needing_dedup_seed.discard(chat_id)
+                try:
+                    await self._seed_dedup(chat)
+                    _vdebug(f"Chat {chat_id}: seeded dedup after restore")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"Chat {chat_id}: failed to seed dedup after restore: {e}")
+
             # Run synchronous tmux/libtmux calls in executor to avoid blocking
             # the event loop for other chats
             loop = asyncio.get_running_loop()
