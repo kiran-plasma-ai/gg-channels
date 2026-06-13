@@ -744,7 +744,13 @@ class TelegramAdapter:
             get_dedup().check_and_add(chat.project, line)
 
     async def set_chat_project(self, chat_id: int, project: str) -> None:
-        """Set project for a chat and infer agent."""
+        """Set project for a chat and infer agent.
+
+        Note: We do NOT seed dedup here. When a user switches to a project,
+        they typically want to see the current/latest meaningful response from
+        that session. Seeding would suppress that response. The wire reader's
+        content-hash dedup prevents the same response from being sent repeatedly.
+        """
         chat = self.get_chat(chat_id)
         old_project = chat.project
         if old_project == project:
@@ -752,7 +758,6 @@ class TelegramAdapter:
         chat.project = project
         chat.agent = infer_agent(project)
         chat.last_capture_index = 0
-        await self._seed_dedup(chat)
         self._save_chats()
 
     async def _ensure_session(self, project: str) -> tuple[bool, str | None]:
