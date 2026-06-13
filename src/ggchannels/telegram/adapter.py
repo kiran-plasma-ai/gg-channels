@@ -384,12 +384,11 @@ def _detect_wire_state(project: str) -> AgentState:
 # Wire path helpers
 # ---------------------------------------------------------------------------
 
-def _find_kimi_wire_path(project: str) -> Path | None:
+def _find_kimi_wire_path_uncached(project: str) -> Path | None:
     """Find the active kimi-code wire.jsonl for a project.
 
-    Uses the same logic as gg-core's find_kimi_wire_path but caches
-    the result for 60 seconds to avoid repeated directory scans.
-    Wire paths are stable during a session but may change on restart.
+    Uses the same logic as gg-core's find_kimi_wire_path. Wire paths are
+    stable during a session but may change on restart.
     """
     from gg_core.core.wire import find_kimi_wire_path as _core_find
 
@@ -409,12 +408,12 @@ def _find_kimi_wire_path_cached(project: str) -> Path | None:
         if now - cached_at < _WIRE_PATH_CACHE_TTL:
             return path
     # Cache miss or expired — call the underlying function
-    path = _find_kimi_wire_path(project)
+    path = _find_kimi_wire_path_uncached(project)
     _wire_path_cache[project] = (path, now)
     return path
 
 
-# Replace the original function with the cached version
+# Public name points to the cached version
 _find_kimi_wire_path = _find_kimi_wire_path_cached
 
 
