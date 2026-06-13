@@ -26,8 +26,9 @@ class TestSwitchBehavior:
         }
 
     @pytest.fixture
-    def fresh_adapter(self, mock_core):
-        """Create adapter with mocked dependencies."""
+    def fresh_adapter(self, mock_core, tmp_path):
+        """Create adapter with mocked dependencies and isolated state file."""
+        state_file = tmp_path / "telegram-chats.json"
         with (
             patch(
                 "ggchannels.telegram.adapter.capture_tmux", mock_core["capture_tmux"]
@@ -59,6 +60,7 @@ class TestSwitchBehavior:
                 "ggchannels.telegram.adapter.detect_state",
                 return_value=MagicMock(name="IDLE"),
             ),
+            patch("ggchannels.telegram.adapter._STATE_FILE", state_file),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
 

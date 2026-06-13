@@ -565,6 +565,10 @@ _MAX_FILES_SENT = 100
 # Max duration to show typing indicator (safety timeout to prevent stuck typing)
 _MAX_TYPING_DURATION = 120
 
+# Where to persist chat-to-project mappings across restarts
+_STATE_DIR = Path.home() / ".cache" / "gg-channels"
+_STATE_FILE = _STATE_DIR / "telegram-chats.json"
+
 
 @dataclass
 class ChatState:
@@ -593,6 +597,27 @@ class ChatState:
         """Mark a file as sent, with automatic eviction via bounded deque."""
         if file_key not in self.files_sent:
             self.files_sent.append(file_key)
+
+    def to_dict(self) -> dict:
+        """Serialize persistent fields."""
+        return {
+            "chat_id": self.chat_id,
+            "project": self.project,
+            "agent": self.agent,
+            "messages_sent": self.messages_sent,
+            "errors_seen": self.errors_seen,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ChatState":
+        """Deserialize from dict. Transient fields are reset."""
+        return cls(
+            chat_id=int(data["chat_id"]),
+            project=data.get("project", "gg-manager"),
+            agent=data.get("agent", "kimi"),
+            messages_sent=int(data.get("messages_sent", 0)),
+            errors_seen=int(data.get("errors_seen", 0)),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +655,9 @@ class TelegramAdapter:
         # Per-chat state; user sends messages to register their chat_id
         self.chats: dict[int, ChatState] = {}
 
+        # Load persisted chat-project mappings from previous runs
+        self._load_chats()
+
         # Per-chat locks to serialize concurrent handlers for the same chat
         self._chat_locks: dict[int, asyncio.Lock] = {}
 
@@ -646,6 +674,38 @@ class TelegramAdapter:
         # Check for single instance
         if not _check_single_instance(token):
             raise RuntimeError("Another Telegram bot instance is already running")
+
+    def _load_chats(self) -> None:
+        """Load persisted chat state from disk."""
+        try:
+            if not _STATE_FILE.exists():
+                return
+            with open(_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                return
+            for item in data:
+                try:
+                    chat = ChatState.from_dict(item)
+                    self.chats[chat.chat_id] = chat
+                except Exception as e:
+                    logger.warning(f"Failed to load chat state item: {e}")
+            if self.chats:
+                logger.info(
+                    f"Restored {len(self.chats)} chat(s) from state file: {_STATE_FILE}"
+                )
+        except Exception as e:
+            logger.warning(f"Failed to load chat state: {e}")
+
+    def _save_chats(self) -> None:
+        """Persist chat state to disk."""
+        try:
+            _STATE_DIR.mkdir(parents=True, exist_ok=True)
+            data = [chat.to_dict() for chat in self.chats.values()]
+            with open(_STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.warning(f"Failed to save chat state: {e}")
 
     def get_chat(self, chat_id: int) -> ChatState:
         """Get or create state for a chat."""
@@ -687,6 +747,7 @@ class TelegramAdapter:
         chat.agent = infer_agent(project)
         chat.last_capture_index = 0
         await self._seed_dedup(chat)
+        self._save_chats()
 
     async def _ensure_session(self, project: str) -> tuple[bool, str | None]:
         """Ensure a tmux session is running, starting it if necessary.
@@ -1298,6 +1359,7 @@ class TelegramAdapter:
         chat_id = update.effective_chat.id
         chat = self.get_chat(chat_id)
         await self._seed_dedup(chat)
+        self._save_chats()
 
         project = chat.project
         assert update.message is not None
