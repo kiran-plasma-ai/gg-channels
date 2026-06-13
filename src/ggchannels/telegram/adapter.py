@@ -247,6 +247,145 @@ def _get_wire_reader(wire_path: Path) -> WireTailReader:
     return _wire_readers[key]
 
 
+# ---------------------------------------------------------------------------
+# Wire tail state reader — incremental state detection for kimi-code sessions
+# ---------------------------------------------------------------------------
+
+class WireTailStateReader:
+    """Incremental state detector for kimi-code wire.jsonl files.
+
+    wire.jsonl is append-only, so we can track file position and only read
+    new lines. This avoids re-reading the entire growing file every poll
+    just to detect whether the agent is WORKING or IDLE.
+
+    The reader maintains a sliding window of the last 100 events and tracks
+    open steps (step.begin without matching step.end). If any step is open,
+    the agent is considered WORKING.
+    """
+
+    # Number of recent events to keep for state detection
+    _WINDOW_SIZE = 100
+
+    def __init__(self, wire_path: Path) -> None:
+        self.wire_path = wire_path
+        self._position = 0
+        self._inode: int | None = None
+        self._size = 0
+        self._recent_events: deque[dict] = deque(maxlen=self._WINDOW_SIZE)
+        self._reset()
+
+    def _reset(self) -> None:
+        """Reset state when file is truncated or replaced."""
+        self._position = 0
+        self._recent_events.clear()
+        try:
+            stat = self.wire_path.stat()
+            self._inode = stat.st_ino
+            self._size = stat.st_size
+        except OSError:
+            self._inode = None
+            self._size = 0
+
+    def _file_changed(self) -> bool:
+        """Check if the file has been replaced or truncated."""
+        try:
+            stat = self.wire_path.stat()
+            if self._inode is not None and stat.st_ino != self._inode:
+                return True  # File was replaced
+            if stat.st_size < self._size:
+                return True  # File was truncated
+            return False
+        except OSError:
+            return True  # File disappeared
+
+    def _read_new_events(self) -> list[dict]:
+        """Read only new lines from the wire file since last read."""
+        if self._file_changed():
+            self._reset()
+
+        new_events: list[dict] = []
+        try:
+            with open(self.wire_path, "r", encoding="utf-8") as f:
+                f.seek(self._position)
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        new_events.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+                self._position = f.tell()
+                try:
+                    stat = self.wire_path.stat()
+                    self._size = stat.st_size
+                    self._inode = stat.st_ino
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return new_events
+
+    def is_working(self) -> bool:
+        """Return True if the agent has any open step in recent events."""
+        new_events = self._read_new_events()
+        for event in new_events:
+            self._recent_events.append(event)
+
+        open_steps: set[str] = set()
+        for event in self._recent_events:
+            if event.get("type") != "context.append_loop_event":
+                continue
+            evt = event.get("event", {})
+            evt_type = evt.get("type")
+            uuid = evt.get("uuid")
+            if not uuid:
+                continue
+            if evt_type == "step.begin":
+                open_steps.add(uuid)
+            elif evt_type == "step.end":
+                open_steps.discard(uuid)
+
+        return bool(open_steps)
+
+
+# Per-project wire state reader cache
+_wire_state_readers: dict[str, WireTailStateReader] = {}
+
+
+def _get_wire_state_reader(wire_path: Path) -> WireTailStateReader:
+    """Get or create a WireTailStateReader for a given wire path."""
+    key = str(wire_path)
+    if key not in _wire_state_readers:
+        _wire_state_readers[key] = WireTailStateReader(wire_path)
+    return _wire_state_readers[key]
+
+
+def _detect_wire_state(project: str) -> AgentState:
+    """Detect agent state using incremental wire tail reading.
+
+    Falls back to gg-core's detect_state only if no wire file is found.
+    This avoids reading the entire growing wire.jsonl every poll.
+    """
+    wire_path = _find_kimi_wire_path(project)
+    if wire_path is None:
+        wire_path = _find_gateway_wire_path(project)
+
+    if wire_path is not None and wire_path.exists():
+        reader = _get_wire_state_reader(wire_path)
+        try:
+            return AgentState.WORKING if reader.is_working() else AgentState.IDLE
+        except Exception:
+            pass
+
+    # Fallback to gg-core's state detection (reads full wire or tmux)
+    return detect_state(project)
+
+
+# ---------------------------------------------------------------------------
+# Wire path helpers
+# ---------------------------------------------------------------------------
+
 def _find_kimi_wire_path(project: str) -> Path | None:
     """Find the active kimi-code wire.jsonl for a project.
 
@@ -966,31 +1105,38 @@ class TelegramAdapter:
             loop = asyncio.get_running_loop()
             full_lines = await loop.run_in_executor(None, capture_tmux, chat.project, 1000)
 
-            # Detect agent state for typing indicator and error handling
-            # Use detect_state(project) which uses wire.jsonl for kimi-code sessions
-            # for accurate state detection instead of stale tmux pane text.
-            # OPTIMIZATION: Only read wire.jsonl when we might need to send something.
-            # When idle with no pending message, skip the expensive wire read and
-            # use tmux-based detection only. The wire file grows unbounded (contains
-            # all tool outputs) and reading it every 3s causes excessive I/O.
+            # Detect agent state for typing indicator and error handling.
+            # Use our incremental wire tail reader for state detection. This avoids
+            # gg-core's detect_state() which reads the entire growing wire.jsonl
+            # every poll (the 73MB websites wire file was being fully read each time).
+            # OPTIMIZATION: Only read wire when we might need to send something.
+            # When idle with no pending message, skip even the incremental wire read.
             agent_working = False
+            state_source = "idle"
             if chat.waiting_since or not self._is_agent_actually_idle(full_lines):
                 try:
                     agent_state = await loop.run_in_executor(
-                        None, detect_state, chat.project
+                        None, _detect_wire_state, chat.project
                     )
                     agent_working = agent_state == AgentState.WORKING
+                    state_source = "wire"
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     # Fallback to tmux-based detection if wire read fails
                     agent_working = detect_state_from_lines(full_lines) == AgentState.WORKING
+                    state_source = "tmux"
             else:
                 # Agent is idle at prompt, no pending message — skip wire read
                 agent_working = False
                 _vdebug(
                     f"Chat {chat_id}: skipping wire read, agent idle with no pending message"
                 )
+
+            _vdebug(
+                f"Chat {chat_id}: state={('WORKING' if agent_working else 'IDLE')} "
+                f"source={state_source}"
+            )
 
             now = time.time()
 
@@ -1051,6 +1197,7 @@ class TelegramAdapter:
             # we have a pending message. When idle with nothing pending, skip the
             # expensive wire read entirely.
             cleaned: list[str] = []
+            extraction_source = "none"
             if agent_working or chat.waiting_since is not None:
                 # Try kimi-code wire with incremental tail reader (avoids re-reading
                 # the entire growing file every poll)
@@ -1063,6 +1210,7 @@ class TelegramAdapter:
                             None, _extract_kimi_wire_text, wire_path
                         )
                         if cleaned:
+                            extraction_source = "kimi-wire-tail"
                             _vdebug(
                                 f"Chat {chat_id}: extracted {len(cleaned)} lines from kimi wire (tail)"
                             )
@@ -1070,17 +1218,6 @@ class TelegramAdapter:
                     raise
                 except Exception as e:
                     _vdebug(f"Chat {chat_id}: kimi wire tail read failed: {e}")
-
-                # Fallback to gg-core's full wire read (handles edge cases)
-                if not cleaned:
-                    try:
-                        cleaned = await loop.run_in_executor(
-                            None, lambda: get_latest_response(chat.project, agent=chat.agent)
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        cleaned = []
 
                 # Fallback to gateway wire format
                 if not cleaned:
@@ -1093,6 +1230,7 @@ class TelegramAdapter:
                                 None, _extract_gateway_wire_text, wire_path
                             )
                             if cleaned:
+                                extraction_source = "gateway-wire"
                                 _vdebug(
                                     f"Chat {chat_id}: extracted {len(cleaned)} lines from gateway wire"
                                 )
@@ -1102,13 +1240,15 @@ class TelegramAdapter:
                         _vdebug(f"Chat {chat_id}: gateway wire extraction failed: {e}")
 
                 # Fallback to tmux extraction only when we have a pending message
-                # or the agent is working. Skip when idle with no pending message
-                # to prevent unnecessary tmux capture processing every poll cycle.
+                # and no wire source produced content. This fallback is a last resort
+                # because tmux parsing is brittle and can leak internal TUI lines.
                 if not cleaned and chat.waiting_since is not None:
                     try:
                         cleaned = await loop.run_in_executor(
                             None, extract_since_last_input, full_lines, chat.agent
                         )
+                        if cleaned:
+                            extraction_source = "tmux"
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -1118,6 +1258,11 @@ class TelegramAdapter:
                 _vdebug(
                     f"Chat {chat_id}: skipping all extraction, agent idle with no pending message"
                 )
+
+            _vdebug(
+                f"Chat {chat_id}: extraction_source={extraction_source} "
+                f"lines={len(cleaned)}"
+            )
             dedup = get_dedup()
             new_cleaned = []
             for line in cleaned:

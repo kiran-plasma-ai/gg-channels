@@ -6,9 +6,17 @@ import json
 import tempfile
 from pathlib import Path
 
+import ggchannels.telegram.adapter
 import pytest
 
-from ggchannels.telegram.adapter import WireTailReader, _extract_kimi_wire_text, _get_wire_reader
+from ggchannels.core import AgentState
+from ggchannels.telegram.adapter import (
+    WireTailReader,
+    WireTailStateReader,
+    _detect_wire_state,
+    _extract_kimi_wire_text,
+    _get_wire_reader,
+)
 
 
 class TestWireTailReader:
@@ -271,11 +279,6 @@ class TestWireTailReader:
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
         assert reader.read() == ["Old"]
-
-        # After pruning, _events should have 1 event (assistant, no user before it)
-        # because last_user_idx was -1 (no user found after pruning... wait,
-        # actually the user IS in the events, so last_user_idx would be 0
-        # after pruning since there's only one user message)
         assert len(reader._events) <= 2
 
         # Append a new turn
@@ -285,3 +288,135 @@ class TestWireTailReader:
 
         result = reader.read()
         assert result == ["New"]
+
+
+class TestWireTailStateReader:
+    """Test WireTailStateReader incremental state detection."""
+
+    def _make_wire_file(self, events: list[dict]) -> Path:
+        """Create a temporary wire.jsonl file with given events."""
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with open(fd, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        return Path(path)
+
+    def test_idle_when_no_steps(self) -> None:
+        """Should return False when there are no open steps."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailStateReader(path)
+        assert reader.is_working() is False
+
+    def test_working_with_open_step(self) -> None:
+        """Should return True when a step.begin has no matching step.end."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailStateReader(path)
+        assert reader.is_working() is True
+
+    def test_idle_after_step_end(self) -> None:
+        """Should return False after step.end closes the step."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+            {"type": "context.append_loop_event", "event": {"type": "step.end", "uuid": "step-1"}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailStateReader(path)
+        assert reader.is_working() is False
+
+    def test_incremental_state_detection(self) -> None:
+        """Should detect state changes from appended events."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailStateReader(path)
+        assert reader.is_working() is False
+
+        # Append a step begin
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}}) + "\n")
+
+        assert reader.is_working() is True
+
+        # Append step end
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "context.append_loop_event", "event": {"type": "step.end", "uuid": "step-1"}}) + "\n")
+
+        assert reader.is_working() is False
+
+    def test_multiple_open_steps(self) -> None:
+        """Should return True if any step is still open."""
+        events = [
+            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-2"}},
+            {"type": "context.append_loop_event", "event": {"type": "step.end", "uuid": "step-1"}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailStateReader(path)
+        assert reader.is_working() is True
+
+    def test_truncation_resets_state(self) -> None:
+        """Should reset and re-detect state when file is truncated."""
+        events = [
+            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailStateReader(path)
+        assert reader.is_working() is True
+
+        # Truncate to empty
+        with open(path, "w") as f:
+            pass
+
+        assert reader.is_working() is False
+
+    def test_window_size_limits_memory(self) -> None:
+        """Should only keep the last WINDOW_SIZE events."""
+        fd, path_str = tempfile.mkstemp(suffix=".jsonl")
+        with open(fd, "w") as f:
+            for i in range(150):
+                f.write(json.dumps({"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": f"step-{i}"}}) + "\n")
+        path = Path(path_str)
+        reader = WireTailStateReader(path)
+        reader.is_working()
+        assert len(reader._recent_events) == 100
+
+    def test_detect_wire_state_returns_idle(self) -> None:
+        """_detect_wire_state should return IDLE for a project with no open steps."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+        ]
+        path = self._make_wire_file(events)
+
+        # Temporarily monkey-patch the wire path finder
+        original_find = ggchannels.telegram.adapter._find_kimi_wire_path
+        try:
+            ggchannels.telegram.adapter._find_kimi_wire_path = lambda project: path
+            from ggchannels.core import AgentState
+            assert _detect_wire_state("test-project") == AgentState.IDLE
+        finally:
+            ggchannels.telegram.adapter._find_kimi_wire_path = original_find
+
+    def test_detect_wire_state_returns_working(self) -> None:
+        """_detect_wire_state should return WORKING for a project with open step."""
+        events = [
+            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+        ]
+        path = self._make_wire_file(events)
+
+        original_find = ggchannels.telegram.adapter._find_kimi_wire_path
+        try:
+            ggchannels.telegram.adapter._find_kimi_wire_path = lambda project: path
+            from ggchannels.core import AgentState
+            assert _detect_wire_state("test-project") == AgentState.WORKING
+        finally:
+            ggchannels.telegram.adapter._find_kimi_wire_path = original_find
+
