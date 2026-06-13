@@ -1498,6 +1498,24 @@ class TelegramAdapter:
                 parse_mode="Markdown",
             )
 
+        # If the agent is already working in this session, let the user know
+        # so the Telegram side understands why output may be delayed.
+        try:
+            loop = asyncio.get_running_loop()
+            agent_state = await loop.run_in_executor(
+                None, _detect_wire_state, project
+            )
+            if agent_state == AgentState.WORKING:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
+                    parse_mode="Markdown",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
         """Handle /projects command."""
         assert update.effective_chat is not None
