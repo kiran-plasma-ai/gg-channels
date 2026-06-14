@@ -840,6 +840,7 @@ class TelegramAdapter:
         self.app.add_handler(CommandHandler("switch", self._handle_switch))
         self.app.add_handler(CommandHandler("projects", self._handle_projects))
         self.app.add_handler(CommandHandler("status", self._handle_status))
+        self.app.add_handler(CommandHandler("diagnose", self._handle_diagnose))
         self.app.add_handler(CommandHandler("files", self._handle_files))
         # Legacy alias: /connect does the same as /switch
         self.app.add_handler(CommandHandler("connect", self._handle_connect))
@@ -894,6 +895,7 @@ class TelegramAdapter:
             BotCommand("project", "Show current project"),
             BotCommand("switch", "Switch or start a project"),
             BotCommand("projects", "List running projects"),
+            BotCommand("diagnose", "Show what the bot sees"),
             BotCommand("files", "List or send files from project"),
             BotCommand("status", "Show bot status"),
             BotCommand("help", "Show available commands"),
@@ -1566,6 +1568,90 @@ class TelegramAdapter:
             f"Uptime: {uptime // 60}m {uptime % 60}s",
             f"Polls: {self._poll_count}",
         ]
+        await update.message.reply_text(
+            "\n".join(lines),
+            parse_mode="Markdown",
+        )
+
+    async def _handle_diagnose(self, update: Update, context: CallbackContext) -> None:
+        """Handle /diagnose command — show what the bot sees vs. what it would send."""
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        assert update.message is not None
+
+        await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+
+        loop = asyncio.get_running_loop()
+        project = chat.project
+        lines: list[str] = [
+            "🔍 *Bot Diagnostics*",
+            "",
+            f"Chat ID: `{chat_id}`",
+            f"Project: `{project}`",
+            f"Agent: `{chat.agent}`",
+        ]
+
+        # Wire path and state
+        wire_path = _find_kimi_wire_path(project)
+        if wire_path:
+            lines.append(f"Wire path: `{wire_path}`")
+            try:
+                size = wire_path.stat().st_size
+                lines.append(f"Wire size: `{size:,} bytes`")
+                state = await loop.run_in_executor(None, _detect_wire_state, project)
+                lines.append(f"Wire state: `{'WORKING' if state == AgentState.WORKING else 'IDLE'}`")
+            except Exception as e:
+                lines.append(f"Wire state error: `{e}`")
+        else:
+            lines.append("Wire path: *not found*")
+
+        # Wire extraction
+        wire_extracted: list[str] = []
+        if wire_path:
+            try:
+                wire_extracted = await loop.run_in_executor(
+                    None, _extract_kimi_wire_text, wire_path
+                )
+                lines.append(f"Wire extracted lines: `{len(wire_extracted)}`")
+                if wire_extracted:
+                    preview = "\n".join(wire_extracted)[:400]
+                    lines.append(f"Wire preview:\n```\n{preview}\n```")
+            except Exception as e:
+                lines.append(f"Wire extraction error: `{e}`")
+
+        # Tmux extraction
+        tmux_extracted: list[str] = []
+        try:
+            full_lines = await loop.run_in_executor(None, capture_tmux, project, 1000)
+            tmux_extracted = await loop.run_in_executor(
+                None, extract_since_last_input, full_lines, chat.agent
+            )
+            lines.append(f"Tmux extracted lines: `{len(tmux_extracted)}`")
+            if tmux_extracted:
+                preview = "\n".join(tmux_extracted)[:400]
+                lines.append(f"Tmux preview:\n```\n{preview}\n```")
+        except Exception as e:
+            lines.append(f"Tmux extraction error: `{e}`")
+
+        # Dedup state
+        dedup = get_dedup()
+        project_hashes = dedup._seen.get(project, set())
+        lines.append(f"Dedup entries for project: `{len(project_hashes)}`")
+
+        # Would-send analysis
+        candidates = wire_extracted if wire_extracted else tmux_extracted
+        new_candidates: list[str] = []
+        for line in candidates:
+            if dedup.check_and_add(project, line):
+                new_candidates.append(line)
+        lines.append(f"Would send now: `{len(new_candidates)}` new lines")
+        if new_candidates:
+            preview = "\n".join(new_candidates)[:400]
+            lines.append(f"Would-send preview:\n```\n{preview}\n```")
+        else:
+            lines.append("No new content to send (already deduped or empty).")
+
         await update.message.reply_text(
             "\n".join(lines),
             parse_mode="Markdown",
