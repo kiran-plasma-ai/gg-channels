@@ -166,41 +166,17 @@ class WireTailReader:
             pass
         return new_events
 
-    def read(self) -> list[str]:
-        """Read new assistant text from the wire file.
+    def _extract_text_from_events(
+        self, events: list[dict]
+    ) -> tuple[list[str], list[str]]:
+        """Extract live and finalized assistant text from a list of events.
 
-        Returns only text that hasn't been returned in a previous call.
-        Uses content hashing to detect truly new responses.
+        Returns (finalized_text_parts, live_text_parts).
         """
-        new_events = self._read_new_events()
-        if not new_events:
-            return []
-
-        self._events.extend(new_events)
-
-        # Extract assistant text from the most recent turn
-        # Find the last user message in our accumulated events
-        last_user_idx = -1
-        for i, event in enumerate(self._events):
-            if (
-                event.get("type") == "context.append_message"
-                and event.get("message", {}).get("role") == "user"
-            ):
-                last_user_idx = i
-
-        # MEMORY FIX: Prune events before the last user message.
-        # Events before the last user message are irrelevant for future
-        # extraction — we only care about the current turn. This prevents
-        # unbounded memory growth as the wire file grows over a long session.
-        if last_user_idx > 0:
-            self._events = self._events[last_user_idx:]
-            last_user_idx = 0
-
-        start_idx = last_user_idx if last_user_idx >= 0 else 0
         live_parts: list[str] = []
         finalized: list[str] = []
 
-        for event in self._events[start_idx:]:
+        for event in events:
             # Live generation events: content.part
             if event.get("type") == "context.append_loop_event":
                 evt = event.get("event", {})
@@ -221,18 +197,91 @@ class WireTailReader:
                             if text:
                                 finalized.append(text)
 
-        # Prefer finalized messages over live chunks
-        result = finalized if finalized else live_parts
+        return finalized, live_parts
+
+    @staticmethod
+    def _is_real_user_message(event: dict) -> bool:
+        """Return True for real user messages, skip system-reminder pseudo-messages."""
+        if event.get("type") != "context.append_message":
+            return False
+        msg = event.get("message", {})
+        if msg.get("role") != "user":
+            return False
+        content = msg.get("content", [])
+        if not content:
+            return False
+        first_item = content[0]
+        if not isinstance(first_item, dict):
+            return False
+        text = first_item.get("text", "")
+        return not str(text).startswith("<system-reminder>")
+
+    def _find_last_real_user_idx(self) -> int:
+        """Return index of the last real user message, or -1 if none."""
+        last_user_idx = -1
+        for i, event in enumerate(self._events):
+            if self._is_real_user_message(event):
+                last_user_idx = i
+        return last_user_idx
+
+    def _return_if_new(self, result: list[str]) -> list[str]:
+        """Return result only if its content hash differs from last returned."""
         if not result:
             return []
-
-        # Hash the result to detect if it's new
         content_hash = hashlib.sha256("".join(result).encode()).hexdigest()[:16]
         if content_hash == self._last_returned_hash:
             return []
-
         self._last_returned_hash = content_hash
         return result
+
+    def read(self) -> list[str]:
+        """Read new assistant text from the current turn.
+
+        Returns only text that hasn't been returned in a previous call.
+        Uses content hashing to detect truly new responses.
+        """
+        new_events = self._read_new_events()
+        if not new_events:
+            return []
+
+        self._events.extend(new_events)
+
+        # Extract assistant text from the most recent turn.
+        # Skip system-reminder pseudo-messages (they are injected by the agent
+        # framework and are not real user input, so they should not reset the
+        # current response window).
+        last_user_idx = self._find_last_real_user_idx()
+
+        # MEMORY FIX: Prune events before the last user message.
+        # Events before the last user message are irrelevant for future
+        # extraction — we only care about the current turn. This prevents
+        # unbounded memory growth as the wire file grows over a long session.
+        if last_user_idx > 0:
+            self._events = self._events[last_user_idx:]
+            last_user_idx = 0
+
+        start_idx = last_user_idx if last_user_idx >= 0 else 0
+        finalized, live_parts = self._extract_text_from_events(
+            self._events[start_idx:]
+        )
+
+        # Prefer finalized messages over live chunks
+        result = finalized if finalized else live_parts
+        return self._return_if_new(result)
+
+    def read_latest(self) -> list[str]:
+        """Read the latest assistant text regardless of user message boundaries.
+
+        This is useful when switching to a project and the user wants to see
+        the most recent meaningful response, even if it belongs to a previous
+        turn. Content-hash dedup still prevents sending the same text twice.
+        """
+        new_events = self._read_new_events()
+        self._events.extend(new_events)
+
+        finalized, live_parts = self._extract_text_from_events(self._events)
+        result = finalized if finalized else live_parts
+        return self._return_if_new(result)
 
 
 # Per-project wire reader cache
@@ -418,9 +467,15 @@ _find_kimi_wire_path = _find_kimi_wire_path_cached
 
 
 def _extract_kimi_wire_text(wire_path: Path) -> list[str]:
-    """Extract latest assistant text using incremental wire reader."""
+    """Extract latest assistant text using incremental wire reader (current turn)."""
     reader = _get_wire_reader(wire_path)
     return reader.read()
+
+
+def _extract_kimi_wire_text_latest(wire_path: Path) -> list[str]:
+    """Extract the latest assistant text regardless of turn boundaries."""
+    reader = _get_wire_reader(wire_path)
+    return reader.read_latest()
 
 
 # ---------------------------------------------------------------------------
@@ -1524,6 +1579,8 @@ class TelegramAdapter:
 
         # If the agent is already working in this session, let the user know
         # so the Telegram side understands why output may be delayed.
+        # If the agent is idle, send the latest meaningful response so the
+        # Telegram side sees the current state of the session.
         try:
             loop = asyncio.get_running_loop()
             agent_state = await loop.run_in_executor(
@@ -1535,6 +1592,28 @@ class TelegramAdapter:
                     text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
                     parse_mode="Markdown",
                 )
+            else:
+                # Agent is idle — send latest response so Telegram shows current state.
+                wire_path = _find_kimi_wire_path(project)
+                if wire_path is not None:
+                    cleaned = await loop.run_in_executor(
+                        None, _extract_kimi_wire_text_latest, wire_path
+                    )
+                    if cleaned:
+                        text = format_for_telegram(cleaned)
+                        if text:
+                            # Seed dedup so the poll loop does not resend it
+                            dedup = get_dedup()
+                            for line in cleaned:
+                                dedup.check_and_add(project, line)
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=text,
+                                disable_web_page_preview=True,
+                            )
+                            chat = self.get_chat(chat_id)
+                            chat.messages_sent += 1
+                            _log_sent_message(chat_id, project, text)
         except asyncio.CancelledError:
             raise
         except Exception:

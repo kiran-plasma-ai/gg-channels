@@ -289,6 +289,33 @@ class TestWireTailReader:
         result = reader.read()
         assert result == ["New"]
 
+    def test_ignores_system_reminder_pseudo_user_messages(self) -> None:
+        """System-reminder pseudo-messages should not reset response window."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "real user question"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Real answer"}}},
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nThe TodoList tool has not been updated"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "step.begin"}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "think", "text": "thinking"}}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        # Should still extract the real answer, not reset to empty because of system reminder
+        assert result == ["Real answer"]
+
+    def test_system_reminder_followed_by_real_response(self) -> None:
+        """If agent produces text after a system reminder, still extract it."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "real user question"}]}},
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nsomething"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Answer after reminder"}}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Answer after reminder"]
+
 
 class TestWireTailStateReader:
     """Test WireTailStateReader incremental state detection."""
