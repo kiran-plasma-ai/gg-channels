@@ -22,11 +22,12 @@ from pathlib import Path
 
 # Note: SessionError, SessionExists, start_session, list_sessions
 # are now re-exported from ggchannels.core for consistency
-from telegram import Bot, BotCommand, Update
+from telegram import Bot, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict, TimedOut
 from telegram.ext import (
     Application,
     CallbackContext,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     filters,
@@ -92,6 +93,15 @@ def _configure_logging() -> None:
 # ---------------------------------------------------------------------------
 # Wire tail reader — incremental wire.jsonl reader for kimi-code sessions
 # ---------------------------------------------------------------------------
+
+@dataclass
+class WireQuestion:
+    """A user question extracted from the wire, ready to send to Telegram."""
+
+    text: str
+    reply_markup: InlineKeyboardMarkup
+    question_uuid: str
+
 
 class WireTailReader:
     """Incremental reader for kimi-code wire.jsonl files.
@@ -193,14 +203,17 @@ class WireTailReader:
             elif evt_type == "tool.call" and evt.get("name") == "AskUserQuestion":
                 self._tool_events.append(event)
 
-    def _format_question(self, evt: dict) -> str:
-        """Format an AskUserQuestion tool call as Telegram text."""
+    def _format_question(self, evt: dict) -> WireQuestion | None:
+        """Format an AskUserQuestion tool call as a Telegram question with inline keyboard."""
         args = evt.get("args", {})
         questions = args.get("questions", [])
         if not questions:
-            return ""
+            return None
 
         parts: list[str] = []
+        buttons: list[list[InlineKeyboardButton]] = []
+        question_uuid = evt.get("uuid") or evt.get("toolCallId") or ""
+
         for q in questions:
             header = q.get("header", "").strip()
             question = q.get("question", "").strip()
@@ -208,23 +221,47 @@ class WireTailReader:
                 parts.append(f"**{header}**")
             if question:
                 parts.append(f"🤔 {question}")
-            for opt in q.get("options", []):
+
+            row: list[InlineKeyboardButton] = []
+            for idx, opt in enumerate(q.get("options", [])):
                 label = opt.get("label", "").strip()
                 desc = opt.get("description", "").strip()
-                if label and desc:
+                if not label:
+                    continue
+                # Show description as the button text when available, otherwise label
+                button_text = desc if desc else label
+                # Callback data: q:<question_uuid>:<option_index>
+                callback_data = f"q:{question_uuid}:{idx}"
+                # Telegram callback_data hard limit is 64 bytes; fall back to a short hash if needed
+                if len(callback_data.encode("utf-8")) > 64:
+                    short_id = hashlib.sha256(question_uuid.encode()).hexdigest()[:12]
+                    callback_data = f"q:{short_id}:{idx}"
+                row.append(InlineKeyboardButton(button_text, callback_data=callback_data))
+                # Display the option label/description in the message body too
+                if desc:
                     parts.append(f"• *{label}* — {desc}")
-                elif label:
+                else:
                     parts.append(f"• {label}")
-        return "\n".join(parts)
+            if row:
+                buttons.append(row)
+
+        if not parts:
+            return None
+
+        reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
+        if reply_markup is None:
+            # No options — treat as plain text prompt
+            return None
+        return WireQuestion(text="\n".join(parts), reply_markup=reply_markup, question_uuid=question_uuid)
 
     def _extract_text_from_events(
         self, events: list[dict]
     ) -> tuple[list[str], list[str]]:
-        """Extract new assistant text and questions from a list of events.
+        """Extract new assistant text from a list of events.
 
-        Returns (finalized_text_parts, live_text_and_question_parts).
-        Uses event UUIDs to ensure each content part and question is only
-        returned once, even if the wire file is re-read.
+        Returns (finalized_text_parts, live_text_parts). Questions are handled
+        separately via read_question() so they can be sent with inline keyboards.
+        Uses event UUIDs to ensure each content part is only returned once.
         """
         finalized: list[str] = []
         live: list[str] = []
@@ -237,6 +274,10 @@ class WireTailReader:
                 evt_type = evt.get("type")
                 uuid = evt.get("uuid") or evt.get("toolCallId")
 
+                # Questions are extracted separately so they can carry inline keyboards
+                if evt_type == "tool.call" and evt.get("name") == "AskUserQuestion":
+                    continue
+
                 if evt_type == "content.part":
                     if uuid and uuid in self._returned_uuids:
                         continue
@@ -245,16 +286,6 @@ class WireTailReader:
                         continue
                     text = part.get("text", "")
                     if not text.strip():
-                        continue
-                    live.append(text)
-                    if uuid:
-                        self._returned_uuids.add(uuid)
-
-                elif evt_type == "tool.call" and evt.get("name") == "AskUserQuestion":
-                    if uuid and uuid in self._returned_uuids:
-                        continue
-                    text = self._format_question(evt)
-                    if not text:
                         continue
                     live.append(text)
                     if uuid:
@@ -360,14 +391,13 @@ class WireTailReader:
         result = finalized if finalized else live
         return self._return_if_new(result)
 
-    def read_pending_question(self) -> str:
+    def read_pending_question(self) -> WireQuestion | None:
         """Return the latest unanswered AskUserQuestion, if any.
 
         Scans the unpruned tool-event history so pending questions are still
         found after the user sends more messages. Marks the returned question
-        as seen so the polling loop won't send it again. Returns an empty
-        string if there is no pending question or if it has already been
-        returned/answered.
+        as seen so the polling loop won't send it again. Returns None if there
+        is no pending question or if it has already been returned/answered.
         """
         new_events = self._read_new_events()
         self._events.extend(new_events)
@@ -383,17 +413,17 @@ class WireTailReader:
                 latest_uuid = evt.get("uuid") or evt.get("toolCallId")
 
         if not latest_question or not latest_uuid:
-            return ""
+            return None
 
         if latest_uuid in self._returned_uuids:
-            return ""
+            return None
         if latest_uuid in self._answered_tool_call_ids:
-            return ""
+            return None
 
-        text = self._format_question(latest_question)
-        if text:
+        question = self._format_question(latest_question)
+        if question:
             self._returned_uuids.add(latest_uuid)
-        return text
+        return question
 
 
 # Per-project wire reader cache
@@ -590,10 +620,32 @@ def _extract_kimi_wire_text_latest(wire_path: Path) -> list[str]:
     return reader.read_latest()
 
 
-def _extract_kimi_wire_pending_question(wire_path: Path) -> str:
+def _extract_kimi_wire_pending_question(wire_path: Path) -> WireQuestion | None:
     """Return the latest unanswered AskUserQuestion from the wire, if any."""
     reader = _get_wire_reader(wire_path)
     return reader.read_pending_question()
+
+
+def _get_question_option_label(
+    wire_path: Path, question_uuid: str, option_index: int
+) -> str | None:
+    """Look up the option label for a given question UUID and option index."""
+    reader = _get_wire_reader(wire_path)
+    # Make sure tool events are loaded
+    reader.read()
+    for event in reader._tool_events:
+        evt = event.get("event", {})
+        if evt.get("type") != "tool.call" or evt.get("name") != "AskUserQuestion":
+            continue
+        uuid = evt.get("uuid") or evt.get("toolCallId")
+        if uuid != question_uuid:
+            continue
+        args = evt.get("args", {})
+        for q in args.get("questions", []):
+            options = q.get("options", [])
+            if 0 <= option_index < len(options):
+                return options[option_index].get("label", "")
+    return None
 
 
 # tmux prompt/status lines that should never be sent as a "response"
@@ -1080,6 +1132,7 @@ class TelegramAdapter:
         self.app.add_handler(CommandHandler("files", self._handle_files))
         # Legacy alias: /connect does the same as /switch
         self.app.add_handler(CommandHandler("connect", self._handle_connect))
+        self.app.add_handler(CallbackQueryHandler(self._handle_callback_query))
         self.app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
         )
@@ -1373,6 +1426,7 @@ class TelegramAdapter:
             cleaned: list[str] = []
             extraction_source = "none"
             wire_path: Path | None = None
+            pending_question: WireQuestion | None = None
             try:
                 wire_path = await loop.run_in_executor(
                     None, _find_kimi_wire_path, chat.project
@@ -1385,6 +1439,13 @@ class TelegramAdapter:
                         extraction_source = "kimi-wire-tail"
                         _vdebug(
                             f"Chat {chat_id}: extracted {len(cleaned)} lines from kimi wire (tail)"
+                        )
+                    pending_question = await loop.run_in_executor(
+                        None, _extract_kimi_wire_pending_question, wire_path
+                    )
+                    if pending_question:
+                        _vdebug(
+                            f"Chat {chat_id}: pending question {pending_question.question_uuid[:8]}"
                         )
             except asyncio.CancelledError:
                 raise
@@ -1412,7 +1473,7 @@ class TelegramAdapter:
 
             _vdebug(
                 f"Chat {chat_id}: extraction_source={extraction_source} "
-                f"lines={len(cleaned)}"
+                f"lines={len(cleaned)} question={pending_question is not None}"
             )
             dedup = get_dedup()
             new_cleaned = []
@@ -1424,12 +1485,17 @@ class TelegramAdapter:
             # Check for files created by the agent. Use full tmux output for
             # detection since file paths may be in raw output not captured by
             # wire extraction. Only check when we have content or are waiting.
-            if cleaned or chat.waiting_since is not None:
+            if cleaned or pending_question or chat.waiting_since is not None:
                 await self._send_files_if_any(chat_id, chat, full_lines)
 
             # If agent is idle and there's nothing new to send, clear waiting state
             # so the typing indicator stops instead of being stuck for 30s
-            if not agent_working and chat.waiting_since is not None and not cleaned:
+            if (
+                not agent_working
+                and chat.waiting_since is not None
+                and not cleaned
+                and not pending_question
+            ):
                 logger.debug(
                     f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
                 )
@@ -1437,52 +1503,74 @@ class TelegramAdapter:
                 chat.typing_start = None
                 return
 
-            if not cleaned:
-                return
-
-            text = format_for_telegram(cleaned)
-
-            if not text:
-                # Same fix: if formatted output is empty and agent is idle, stop typing
-                if not agent_working and chat.waiting_since is not None:
-                    logger.debug(
-                        f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
-                    )
-                    chat.waiting_since = None
-                return
-
             # Rate limiting: prevent spam and Telegram rate-limit blocks
             now = time.time()
-            if now - chat.last_message < 2:
-                _vdebug(f"Rate limited chat {chat_id}: skipping message")
-                # Clear waiting state if agent is idle so typing doesn't get stuck
-                if not agent_working and chat.waiting_since is not None:
-                    chat.waiting_since = None
-                    chat.typing_start = None
-                return
+            can_send = now - chat.last_message >= 2
 
-            try:
-                self._log_sent_message(chat_id, chat.project, text)
-                await self.bot.send_message(
-                    chat_id=chat_id,
-                    text=text,
-                    disable_web_page_preview=True,
-                )
-                chat.last_message = now
-                chat.messages_sent += 1
-                _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
-                # Clear waiting state when we get a response
-                chat.waiting_since = None
-                chat.typing_start = None
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.error(f"Failed to send to {chat_id}: {e}")
-                chat.errors_seen += 1
-                # Clear waiting state on send failure to prevent stuck typing indicator
-                if not agent_working:
-                    chat.waiting_since = None
-                    chat.typing_start = None
+            if cleaned:
+                text = format_for_telegram(cleaned)
+                if text:
+                    if can_send:
+                        try:
+                            self._log_sent_message(chat_id, chat.project, text)
+                            await self.bot.send_message(
+                                chat_id=chat_id,
+                                text=text,
+                                disable_web_page_preview=True,
+                            )
+                            chat.last_message = now
+                            chat.messages_sent += 1
+                            _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
+                            # Clear waiting state when we get a response
+                            chat.waiting_since = None
+                            chat.typing_start = None
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            logger.error(f"Failed to send to {chat_id}: {e}")
+                            chat.errors_seen += 1
+                            if not agent_working:
+                                chat.waiting_since = None
+                                chat.typing_start = None
+                    else:
+                        _vdebug(f"Rate limited chat {chat_id}: skipping text message")
+                        if not agent_working and chat.waiting_since is not None:
+                            chat.waiting_since = None
+                            chat.typing_start = None
+                else:
+                    if not agent_working and chat.waiting_since is not None:
+                        logger.debug(
+                            f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
+                        )
+                        chat.waiting_since = None
+
+            if pending_question:
+                if can_send:
+                    try:
+                        self._log_sent_message(chat_id, chat.project, pending_question.text)
+                        await self.bot.send_message(
+                            chat_id=chat_id,
+                            text=pending_question.text,
+                            reply_markup=pending_question.reply_markup,
+                            disable_web_page_preview=True,
+                        )
+                        chat.last_message = now
+                        chat.messages_sent += 1
+                        _vdebug(
+                            f"Sent question to chat {chat_id}: {pending_question.text[:50]}"
+                        )
+                        if not agent_working:
+                            chat.waiting_since = None
+                            chat.typing_start = None
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(f"Failed to send question to {chat_id}: {e}")
+                        chat.errors_seen += 1
+                else:
+                    _vdebug(f"Rate limited chat {chat_id}: skipping question")
+
+            return
 
     async def _send_files_if_any(
         self, chat_id: int, chat: ChatState, lines: list[str]
@@ -1739,7 +1827,7 @@ class TelegramAdapter:
                     None, _detect_wire_state, project
                 )
 
-                pending_question = ""
+                pending_question: WireQuestion | None = None
                 try:
                     wire_path = await loop.run_in_executor(
                         None, _find_kimi_wire_path, project
@@ -1756,7 +1844,8 @@ class TelegramAdapter:
                 if pending_question:
                     await context.bot.send_message(
                         chat_id=chat_id,
-                        text=f"📋 The agent is waiting for input in `{project}`:\n\n{pending_question}",
+                        text=f"📋 The agent is waiting for input in `{project}`:\n\n{pending_question.text}",
+                        reply_markup=pending_question.reply_markup,
                         parse_mode="Markdown",
                     )
                 elif agent_state == AgentState.WORKING:
@@ -1769,6 +1858,79 @@ class TelegramAdapter:
                 raise
             except Exception:
                 pass
+
+    async def _handle_callback_query(
+        self, update: Update, context: CallbackContext
+    ) -> None:
+        """Handle inline keyboard button presses for AskUserQuestion options."""
+        if not update.callback_query or not update.effective_chat:
+            return
+        query = update.callback_query
+        data = query.data or ""
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+
+        if not data.startswith("q:"):
+            await query.answer("Unknown action")
+            return
+
+        parts = data.split(":")
+        if len(parts) != 3:
+            await query.answer("Invalid option")
+            return
+        _, question_uuid, idx_str = parts
+        try:
+            option_index = int(idx_str)
+        except ValueError:
+            await query.answer("Invalid option")
+            return
+
+        loop = asyncio.get_running_loop()
+        try:
+            wire_path = await loop.run_in_executor(
+                None, _find_kimi_wire_path, chat.project
+            )
+            if wire_path is None or not wire_path.exists():
+                await query.answer("Wire file not found")
+                return
+            option_label = await loop.run_in_executor(
+                None, _get_question_option_label, wire_path, question_uuid, option_index
+            )
+            if not option_label:
+                await query.answer("Option not found")
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Failed to look up question option: {e}")
+            await query.answer("Failed to process option")
+            return
+
+        # Forward the selected option to the tmux session
+        prefix = ""
+        if self.include_prefix:
+            prefix = f"[Telegram:{chat_id}] "
+        full_message = f"{prefix}{option_label}"
+
+        try:
+            ok = await loop.run_in_executor(
+                None, send_to_tmux, chat.project, full_message
+            )
+            if not ok:
+                await query.answer("Failed to send to agent")
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Failed to send option to tmux: {e}")
+            await query.answer("Failed to send to agent")
+            return
+
+        await query.answer(f"Sent: {option_label}")
+
+        # Update chat state so the poll loop shows a typing indicator while waiting
+        chat.waiting_since = time.time()
+        chat.typing_start = None
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
         """Handle /projects command."""

@@ -448,7 +448,7 @@ class TestWireTailStateReader:
             ggchannels.telegram.adapter._find_kimi_wire_path = original_find
 
     def test_extracts_ask_user_question(self) -> None:
-        """Should extract AskUserQuestion tool calls as formatted text."""
+        """Should extract AskUserQuestion tool calls as formatted text with keyboard."""
         events = [
             {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
             {"type": "context.append_loop_event", "event": {
@@ -469,11 +469,14 @@ class TestWireTailStateReader:
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
-        result = reader.read()
-        assert len(result) == 1
-        assert "What should I improve?" in result[0]
-        assert "SEO" in result[0]
-        assert "Mobile" in result[0]
+        question = reader.read_pending_question()
+        assert question is not None
+        assert "What should I improve?" in question.text
+        assert "SEO" in question.text
+        assert "Mobile" in question.text
+        assert question.reply_markup is not None
+        assert len(question.reply_markup.inline_keyboard) == 1
+        assert len(question.reply_markup.inline_keyboard[0]) == 2
 
     def test_question_not_returned_twice(self) -> None:
         """AskUserQuestion should be returned only once."""
@@ -484,14 +487,16 @@ class TestWireTailStateReader:
                 "uuid": "q-1",
                 "name": "AskUserQuestion",
                 "args": {
-                    "questions": [{"question": "What next?", "options": []}]
+                    "questions": [{"question": "What next?", "options": [{"label": "Yes"}]}]
                 },
             }},
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
-        assert reader.read() == ["🤔 What next?"]
-        assert reader.read() == []
+        q1 = reader.read_pending_question()
+        assert q1 is not None
+        assert "What next?" in q1.text
+        assert reader.read_pending_question() is None
 
     def test_read_pending_question(self) -> None:
         """read_pending_question returns latest unanswered question."""
@@ -501,7 +506,7 @@ class TestWireTailStateReader:
                 "uuid": "q-old",
                 "toolCallId": "q-old",
                 "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "Old?", "options": []}]},
+                "args": {"questions": [{"question": "Old?", "options": [{"label": "Old"}]}]},
             }},
             {"type": "context.append_loop_event", "event": {
                 "type": "tool.result",
@@ -513,23 +518,25 @@ class TestWireTailStateReader:
                 "uuid": "q-new",
                 "toolCallId": "q-new",
                 "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "New?", "options": []}]},
+                "args": {"questions": [{"question": "New?", "options": [{"label": "New"}]}]},
             }},
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
-        assert "New?" in reader.read_pending_question()
-        assert "Old?" not in reader.read_pending_question()
+        q = reader.read_pending_question()
+        assert q is not None
+        assert "New?" in q.text
+        assert "Old?" not in q.text
 
-    def test_read_pending_question_empty_when_answered(self) -> None:
-        """read_pending_question returns empty when latest question is answered."""
+    def test_read_pending_question_none_when_answered(self) -> None:
+        """read_pending_question returns None when latest question is answered."""
         events = [
             {"type": "context.append_loop_event", "event": {
                 "type": "tool.call",
                 "uuid": "q-1",
                 "toolCallId": "q-1",
                 "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "What?", "options": []}]},
+                "args": {"questions": [{"question": "What?", "options": [{"label": "Yes"}]}]},
             }},
             {"type": "context.append_loop_event", "event": {
                 "type": "tool.result",
@@ -539,5 +546,5 @@ class TestWireTailStateReader:
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
-        assert reader.read_pending_question() == ""
+        assert reader.read_pending_question() is None
 
