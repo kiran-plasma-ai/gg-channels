@@ -567,6 +567,28 @@ _MAX_TYPING_DURATION = 120
 # Where to persist chat-to-project mappings across restarts
 _STATE_DIR = Path.home() / ".cache" / "gg-channels"
 _STATE_FILE = _STATE_DIR / "telegram-chats.json"
+# Log of messages sent by the bot (for debugging stream mismatches)
+_SENT_LOG_FILE = _STATE_DIR / "sent-messages.jsonl"
+
+
+def _log_sent_message(chat_id: int, project: str, text: str) -> None:
+    """Append a sent-message record to the debug log.
+
+    This log lets operators compare what the bot sent to Telegram against
+    what was detected in the wire stream.
+    """
+    try:
+        _STATE_DIR.mkdir(parents=True, exist_ok=True)
+        record = {
+            "ts": time.time(),
+            "chat_id": chat_id,
+            "project": project,
+            "text": text,
+        }
+        with open(_SENT_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as e:
+        logger.debug(f"Failed to log sent message: {e}")
 
 
 @dataclass
@@ -1236,6 +1258,7 @@ class TelegramAdapter:
                 return
 
             try:
+                _log_sent_message(chat_id, chat.project, text)
                 await self.bot.send_message(
                     chat_id=chat_id,
                     text=text,
