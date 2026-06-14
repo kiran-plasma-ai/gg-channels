@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import tempfile
+import threading
 import time
 from collections import deque
 from contextlib import suppress
@@ -45,7 +46,6 @@ from ggchannels.core import (
     extract_since_last_input,
     format_for_telegram,
     get_dedup,
-    get_latest_response,
     get_project_path,
     infer_agent,
     list_sessions,
@@ -99,7 +99,7 @@ class WireQuestion:
     """A user question extracted from the wire, ready to send to Telegram."""
 
     text: str
-    reply_markup: InlineKeyboardMarkup
+    reply_markup: InlineKeyboardMarkup | None
     question_uuid: str
 
 
@@ -130,6 +130,9 @@ class WireTailReader:
         # Tool call/result events are kept unpruned so we can detect pending
         # questions even after the user sends more messages.
         self._tool_events: list[dict] = []
+        # The reader is accessed from the poll loop and from callback handlers,
+        # both via run_in_executor. Protect mutable state with a lock.
+        self._lock = threading.Lock()
         self._reset()
 
     def _reset(self) -> None:
@@ -152,11 +155,10 @@ class WireTailReader:
         """Check if the file has been replaced or truncated."""
         try:
             stat = self.wire_path.stat()
-            if self._inode is not None and stat.st_ino != self._inode:
-                return True  # File was replaced
-            if stat.st_size < self._size:
-                return True  # File was truncated
-            return False
+            return (
+                (self._inode is not None and stat.st_ino != self._inode)  # replaced
+                or stat.st_size < self._size  # truncated
+            )
         except OSError:
             return True  # File disappeared
 
@@ -167,7 +169,7 @@ class WireTailReader:
 
         new_events: list[dict] = []
         try:
-            with open(self.wire_path, "r", encoding="utf-8") as f:
+            with open(self.wire_path, encoding="utf-8") as f:
                 f.seek(self._position)
                 for line in f:
                     line = line.strip()
@@ -213,8 +215,11 @@ class WireTailReader:
         parts: list[str] = []
         buttons: list[list[InlineKeyboardButton]] = []
         question_uuid = evt.get("uuid") or evt.get("toolCallId") or ""
+        # Stable short ID for callback data: always use it so lookup does not
+        # have to know whether the original UUID was truncated.
+        short_id = hashlib.sha256(question_uuid.encode()).hexdigest()[:12]
 
-        for q in questions:
+        for qidx, q in enumerate(questions):
             header = q.get("header", "").strip()
             question = q.get("question", "").strip()
             if header:
@@ -230,12 +235,10 @@ class WireTailReader:
                     continue
                 # Show description as the button text when available, otherwise label
                 button_text = desc if desc else label
-                # Callback data: q:<question_uuid>:<option_index>
-                callback_data = f"q:{question_uuid}:{idx}"
-                # Telegram callback_data hard limit is 64 bytes; fall back to a short hash if needed
-                if len(callback_data.encode("utf-8")) > 64:
-                    short_id = hashlib.sha256(question_uuid.encode()).hexdigest()[:12]
-                    callback_data = f"q:{short_id}:{idx}"
+                # Telegram button text is limited to 64 characters
+                button_text = button_text[:64]
+                # Callback data: q:<short_id>:<question_index>:<option_index>
+                callback_data = f"q:{short_id}:{qidx}:{idx}"
                 row.append(InlineKeyboardButton(button_text, callback_data=callback_data))
                 # Display the option label/description in the message body too
                 if desc:
@@ -249,9 +252,6 @@ class WireTailReader:
             return None
 
         reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
-        if reply_markup is None:
-            # No options — treat as plain text prompt
-            return None
         return WireQuestion(text="\n".join(parts), reply_markup=reply_markup, question_uuid=question_uuid)
 
     def _extract_text_from_events(
@@ -345,36 +345,37 @@ class WireTailReader:
         Uses event UUIDs for questions/content parts and content hashing as a
         safety net to detect truly new responses.
         """
-        new_events = self._read_new_events()
-        if not new_events and not self._events:
-            return []
+        with self._lock:
+            new_events = self._read_new_events()
+            if not new_events and not self._events:
+                return []
 
-        self._events.extend(new_events)
-        self._record_tool_results(new_events)
+            self._events.extend(new_events)
+            self._record_tool_results(new_events)
 
-        # Extract assistant text from the most recent turn.
-        # Skip system-reminder pseudo-messages (they are injected by the agent
-        # framework and are not real user input, so they should not reset the
-        # current response window).
-        last_user_idx = self._find_last_real_user_idx()
+            # Extract assistant text from the most recent turn.
+            # Skip system-reminder pseudo-messages (they are injected by the agent
+            # framework and are not real user input, so they should not reset the
+            # current response window).
+            last_user_idx = self._find_last_real_user_idx()
 
-        # MEMORY FIX: Prune events before the last user message.
-        # Events before the last user message are irrelevant for future
-        # extraction — we only care about the current turn. This prevents
-        # unbounded memory growth as the wire file grows over a long session.
-        if last_user_idx > 0:
-            self._events = self._events[last_user_idx:]
-            last_user_idx = 0
+            # MEMORY FIX: Prune events before the last user message.
+            # Events before the last user message are irrelevant for future
+            # extraction — we only care about the current turn. This prevents
+            # unbounded memory growth as the wire file grows over a long session.
+            if last_user_idx > 0:
+                self._events = self._events[last_user_idx:]
+                last_user_idx = 0
 
-        start_idx = last_user_idx if last_user_idx >= 0 else 0
-        finalized, live = self._extract_text_from_events(
-            self._events[start_idx:]
-        )
+            start_idx = last_user_idx if last_user_idx >= 0 else 0
+            finalized, live = self._extract_text_from_events(
+                self._events[start_idx:]
+            )
 
-        # Prefer finalized messages over live chunks; questions are returned
-        # alongside live chunks so the user sees prompts even when idle.
-        result = finalized if finalized else live
-        return self._return_if_new(result)
+            # Prefer finalized messages over live chunks; questions are returned
+            # alongside live chunks so the user sees prompts even when idle.
+            result = finalized if finalized else live
+            return self._return_if_new(result)
 
     def read_latest(self) -> list[str]:
         """Read the latest assistant text and questions regardless of turn.
@@ -383,13 +384,14 @@ class WireTailReader:
         the most recent meaningful response, even if it belongs to a previous
         turn. Event UUID tracking prevents sending the same content twice.
         """
-        new_events = self._read_new_events()
-        self._events.extend(new_events)
-        self._record_tool_results(new_events)
+        with self._lock:
+            new_events = self._read_new_events()
+            self._events.extend(new_events)
+            self._record_tool_results(new_events)
 
-        finalized, live = self._extract_text_from_events(self._events)
-        result = finalized if finalized else live
-        return self._return_if_new(result)
+            finalized, live = self._extract_text_from_events(self._events)
+            result = finalized if finalized else live
+            return self._return_if_new(result)
 
     def read_pending_question(self) -> WireQuestion | None:
         """Return the latest unanswered AskUserQuestion, if any.
@@ -399,31 +401,32 @@ class WireTailReader:
         as seen so the polling loop won't send it again. Returns None if there
         is no pending question or if it has already been returned/answered.
         """
-        new_events = self._read_new_events()
-        self._events.extend(new_events)
-        self._record_tool_results(new_events)
+        with self._lock:
+            new_events = self._read_new_events()
+            self._events.extend(new_events)
+            self._record_tool_results(new_events)
 
-        latest_question: dict | None = None
-        latest_uuid: str | None = None
+            latest_question: dict | None = None
+            latest_uuid: str | None = None
 
-        for event in self._tool_events:
-            evt = event.get("event", {})
-            if evt.get("type") == "tool.call" and evt.get("name") == "AskUserQuestion":
-                latest_question = evt
-                latest_uuid = evt.get("uuid") or evt.get("toolCallId")
+            for event in self._tool_events:
+                evt = event.get("event", {})
+                if evt.get("type") == "tool.call" and evt.get("name") == "AskUserQuestion":
+                    latest_question = evt
+                    latest_uuid = evt.get("uuid") or evt.get("toolCallId")
 
-        if not latest_question or not latest_uuid:
-            return None
+            if not latest_question or not latest_uuid:
+                return None
 
-        if latest_uuid in self._returned_uuids:
-            return None
-        if latest_uuid in self._answered_tool_call_ids:
-            return None
+            if latest_uuid in self._returned_uuids:
+                return None
+            if latest_uuid in self._answered_tool_call_ids:
+                return None
 
-        question = self._format_question(latest_question)
-        if question:
-            self._returned_uuids.add(latest_uuid)
-        return question
+            question = self._format_question(latest_question)
+            if question:
+                self._returned_uuids.add(latest_uuid)
+            return question
 
 
 # Per-project wire reader cache
@@ -481,11 +484,10 @@ class WireTailStateReader:
         """Check if the file has been replaced or truncated."""
         try:
             stat = self.wire_path.stat()
-            if self._inode is not None and stat.st_ino != self._inode:
-                return True  # File was replaced
-            if stat.st_size < self._size:
-                return True  # File was truncated
-            return False
+            return (
+                (self._inode is not None and stat.st_ino != self._inode)  # replaced
+                or stat.st_size < self._size  # truncated
+            )
         except OSError:
             return True  # File disappeared
 
@@ -496,7 +498,7 @@ class WireTailStateReader:
 
         new_events: list[dict] = []
         try:
-            with open(self.wire_path, "r", encoding="utf-8") as f:
+            with open(self.wire_path, encoding="utf-8") as f:
                 f.seek(self._position)
                 for line in f:
                     line = line.strip()
@@ -627,24 +629,32 @@ def _extract_kimi_wire_pending_question(wire_path: Path) -> WireQuestion | None:
 
 
 def _get_question_option_label(
-    wire_path: Path, question_uuid: str, option_index: int
+    wire_path: Path, short_id: str, question_index: int, option_index: int
 ) -> str | None:
-    """Look up the option label for a given question UUID and option index."""
-    reader = _get_wire_reader(wire_path)
-    # Make sure tool events are loaded
+    """Look up the option label for a given callback payload.
+
+    Uses a fresh reader so the production reader's position and dedup state
+    are not mutated by a callback lookup.
+    """
+    # Fresh reader: loads the file without affecting the cached production reader.
+    reader = WireTailReader(wire_path)
     reader.read()
     for event in reader._tool_events:
         evt = event.get("event", {})
         if evt.get("type") != "tool.call" or evt.get("name") != "AskUserQuestion":
             continue
         uuid = evt.get("uuid") or evt.get("toolCallId")
-        if uuid != question_uuid:
+        if not uuid:
+            continue
+        if hashlib.sha256(uuid.encode()).hexdigest()[:12] != short_id:
             continue
         args = evt.get("args", {})
-        for q in args.get("questions", []):
-            options = q.get("options", [])
-            if 0 <= option_index < len(options):
-                return options[option_index].get("label", "")
+        questions = args.get("questions", [])
+        if not (0 <= question_index < len(questions)):
+            return None
+        options = questions[question_index].get("options", [])
+        if 0 <= option_index < len(options):
+            return options[option_index].get("label", "")
     return None
 
 
@@ -849,6 +859,11 @@ class ChatState:
     )
     # When typing indicator was first shown for current session (used for timeout)
     typing_start: float | None = None
+    # Outgoing message queue: holds wire-extracted items until rate limit allows
+    # sending. Prevents dropping text/questions when they arrive during a rate-
+    # limited window.
+    outgoing_text: list[str] | None = field(default=None)
+    outgoing_question: WireQuestion | None = field(default=None)
 
     def mark_file_sent(self, file_key: str) -> None:
         """Mark a file as sent, with automatic eviction via bounded deque."""
@@ -866,7 +881,7 @@ class ChatState:
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "ChatState":
+    def from_dict(cls, data: dict) -> ChatState:
         """Deserialize from dict. Transient fields are reset."""
         return cls(
             chat_id=int(data["chat_id"]),
@@ -962,7 +977,7 @@ class TelegramAdapter:
         try:
             if not self._state_file.exists():
                 return
-            with open(self._state_file, "r", encoding="utf-8") as f:
+            with open(self._state_file, encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, list):
                 return
@@ -1482,35 +1497,34 @@ class TelegramAdapter:
                     new_cleaned.append(line)
             cleaned = new_cleaned
 
+            # Queue newly extracted items. Replacing any older queued item with
+            # the latest ensures we do not send stale wire snapshots.
+            if cleaned:
+                chat.outgoing_text = cleaned
+            if pending_question:
+                chat.outgoing_question = pending_question
+
             # Check for files created by the agent. Use full tmux output for
             # detection since file paths may be in raw output not captured by
             # wire extraction. Only check when we have content or are waiting.
-            if cleaned or pending_question or chat.waiting_since is not None:
+            if (
+                cleaned
+                or pending_question
+                or chat.outgoing_text
+                or chat.outgoing_question
+                or chat.waiting_since is not None
+            ):
                 await self._send_files_if_any(chat_id, chat, full_lines)
 
-            # If agent is idle and there's nothing new to send, clear waiting state
-            # so the typing indicator stops instead of being stuck for 30s
-            if (
-                not agent_working
-                and chat.waiting_since is not None
-                and not cleaned
-                and not pending_question
-            ):
-                logger.debug(
-                    f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
-                )
-                chat.waiting_since = None
-                chat.typing_start = None
-                return
-
-            # Rate limiting: prevent spam and Telegram rate-limit blocks
+            # Rate limiting: prevent spam and Telegram rate-limit blocks.
+            # Flush at most one queued item per poll cycle.
             now = time.time()
             can_send = now - chat.last_message >= 2
 
-            if cleaned:
-                text = format_for_telegram(cleaned)
-                if text:
-                    if can_send:
+            if can_send:
+                if chat.outgoing_text:
+                    text = format_for_telegram(chat.outgoing_text)
+                    if text:
                         try:
                             self._log_sent_message(chat_id, chat.project, text)
                             await self.bot.send_message(
@@ -1533,31 +1547,30 @@ class TelegramAdapter:
                                 chat.waiting_since = None
                                 chat.typing_start = None
                     else:
-                        _vdebug(f"Rate limited chat {chat_id}: skipping text message")
                         if not agent_working and chat.waiting_since is not None:
+                            logger.debug(
+                                f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
+                            )
                             chat.waiting_since = None
-                            chat.typing_start = None
-                else:
-                    if not agent_working and chat.waiting_since is not None:
-                        logger.debug(
-                            f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
-                        )
-                        chat.waiting_since = None
+                    # Item handled (sent or empty): clear it from the queue
+                    chat.outgoing_text = None
 
-            if pending_question:
-                if can_send:
+                elif chat.outgoing_question:
                     try:
-                        self._log_sent_message(chat_id, chat.project, pending_question.text)
+                        self._log_sent_message(
+                            chat_id, chat.project, chat.outgoing_question.text
+                        )
                         await self.bot.send_message(
                             chat_id=chat_id,
-                            text=pending_question.text,
-                            reply_markup=pending_question.reply_markup,
+                            text=chat.outgoing_question.text,
+                            reply_markup=chat.outgoing_question.reply_markup,
+                            parse_mode="Markdown",
                             disable_web_page_preview=True,
                         )
                         chat.last_message = now
                         chat.messages_sent += 1
                         _vdebug(
-                            f"Sent question to chat {chat_id}: {pending_question.text[:50]}"
+                            f"Sent question to chat {chat_id}: {chat.outgoing_question.text[:50]}"
                         )
                         if not agent_working:
                             chat.waiting_since = None
@@ -1567,8 +1580,26 @@ class TelegramAdapter:
                     except Exception as e:
                         logger.error(f"Failed to send question to {chat_id}: {e}")
                         chat.errors_seen += 1
-                else:
-                    _vdebug(f"Rate limited chat {chat_id}: skipping question")
+                    finally:
+                        # Only clear if send succeeded? We clear regardless;
+                        # if it failed, the reader's dedup already suppressed
+                        # re-extraction. This matches previous behavior; the
+                        # queue only fixes rate-limit drops.
+                        chat.outgoing_question = None
+
+            # If agent is idle and there's nothing left to send, clear waiting state
+            # so the typing indicator stops instead of being stuck for 30s
+            if (
+                not agent_working
+                and chat.waiting_since is not None
+                and not chat.outgoing_text
+                and not chat.outgoing_question
+            ):
+                logger.debug(
+                    f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
+                )
+                chat.waiting_since = None
+                chat.typing_start = None
 
             return
 
@@ -1803,6 +1834,7 @@ class TelegramAdapter:
                 return
 
             await self.set_chat_project(chat_id, project)
+            chat = self.get_chat(chat_id)
 
             if started:
                 await update.message.reply_text(
@@ -1848,16 +1880,19 @@ class TelegramAdapter:
                         reply_markup=pending_question.reply_markup,
                         parse_mode="Markdown",
                     )
+                    chat.last_message = time.time()
+                    chat.outgoing_question = None
                 elif agent_state == AgentState.WORKING:
                     await context.bot.send_message(
                         chat_id=chat_id,
                         text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
                         parse_mode="Markdown",
                     )
+                    chat.last_message = time.time()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as e:
+                logger.error(f"Failed to send pending question/working notice for {project}: {e}")
 
     async def _handle_callback_query(
         self, update: Update, context: CallbackContext
@@ -1875,11 +1910,12 @@ class TelegramAdapter:
             return
 
         parts = data.split(":")
-        if len(parts) != 3:
+        if len(parts) != 4:
             await query.answer("Invalid option")
             return
-        _, question_uuid, idx_str = parts
+        _, short_id, qidx_str, idx_str = parts
         try:
+            question_index = int(qidx_str)
             option_index = int(idx_str)
         except ValueError:
             await query.answer("Invalid option")
@@ -1894,7 +1930,12 @@ class TelegramAdapter:
                 await query.answer("Wire file not found")
                 return
             option_label = await loop.run_in_executor(
-                None, _get_question_option_label, wire_path, question_uuid, option_index
+                None,
+                _get_question_option_label,
+                wire_path,
+                short_id,
+                question_index,
+                option_index,
             )
             if not option_label:
                 await query.answer("Option not found")
@@ -2015,7 +2056,7 @@ class TelegramAdapter:
         # production reader's position or _last_returned_hash.
         wire_path = _find_kimi_wire_path(project)
         if wire_path:
-            lines.append(f"Wire found: `yes`")
+            lines.append("Wire found: `yes`")
             try:
                 size = wire_path.stat().st_size
                 lines.append(f"Wire size: `{size:,} bytes`")

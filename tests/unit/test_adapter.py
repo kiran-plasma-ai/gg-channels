@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from ggchannels.core import AgentState
 
 
 class TestSwitchBehavior:
@@ -53,10 +54,6 @@ class TestSwitchBehavior:
             ),
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
             patch("ggchannels.telegram.adapter.start_session", return_value=None),
-            patch(
-                "ggchannels.telegram.adapter.get_latest_response",
-                return_value=[],
-            ),
             patch(
                 "ggchannels.telegram.adapter.detect_state",
                 return_value=MagicMock(name="IDLE"),
@@ -302,10 +299,6 @@ class TestDedupPerProject:
             patch("gg_core.list_sessions", return_value=["gg-manager", "gg-voice"]),
             patch("ggchannels.telegram.adapter.start_session", return_value=None),
             patch(
-                "ggchannels.telegram.adapter.get_latest_response",
-                return_value=[],
-            ),
-            patch(
                 "ggchannels.telegram.adapter.detect_state",
                 return_value=MagicMock(name="IDLE"),
             ),
@@ -313,10 +306,6 @@ class TestDedupPerProject:
                 "ggchannels.telegram.adapter._find_kimi_wire_path",
                 return_value=None,
             ),
-            patch(
-                "ggchannels.telegram.adapter.get_latest_response",
-                return_value=[],
-            ) as get_latest,
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
 
@@ -330,11 +319,11 @@ class TestDedupPerProject:
                 cold_start_delay=0.0,
                 poll_interval=999,
             )
-            yield adapter, mock_dedup, capture, extract, fmt, get_latest
+            yield adapter, mock_dedup, capture, extract, fmt
 
     def test_dedup_keys_match_project_name(self, adapter_with_dedup):
         """Dedup uses project name as session key."""
-        adapter, mock_dedup, _, _, _, _ = adapter_with_dedup
+        adapter, mock_dedup, _, _, _ = adapter_with_dedup
 
         adapter.get_chat(123)
         calls = mock_dedup.check_and_add.call_args_list
@@ -346,7 +335,7 @@ class TestDedupPerProject:
     @pytest.mark.asyncio
     async def test_poll_chat_uses_chat_project_dedup_key(self, adapter_with_dedup):
         """_poll_chat calls dedup with chat.project, not default project."""
-        adapter, mock_dedup, capture, extract, fmt, get_latest = adapter_with_dedup
+        adapter, mock_dedup, capture, extract, fmt = adapter_with_dedup
 
         adapter.get_chat(123)  # project = gg-voice
         mock_dedup.check_and_add.reset_mock()
@@ -355,12 +344,15 @@ class TestDedupPerProject:
         await adapter.set_chat_project(123, "gg-manager")
 
         capture.return_value = ["new response"]
-        get_latest.return_value = ["new response"]
         extract.return_value = ["new response"]
         fmt.return_value = "new response"
+        mock_dedup.check_and_add.return_value = True
 
         adapter.bot = MagicMock()
         adapter.bot.send_message = AsyncMock()
+
+        # tmux fallback is used when waiting_since is set and no wire file exists
+        adapter.chats[123].waiting_since = time.time()
 
         await adapter._poll_chat(123)
 
@@ -378,7 +370,7 @@ class TestDedupPerProject:
         was shared incorrectly, gg-manager content might be filtered out.
         This test verifies the dedup key switch works correctly.
         """
-        adapter, mock_dedup, capture, extract, fmt, get_latest = adapter_with_dedup
+        adapter, mock_dedup, capture, extract, fmt = adapter_with_dedup
 
         # Simulate starting with gg-voice (seeds dedup)
         adapter.get_chat(123)  # dedup seeded for gg-voice
@@ -389,7 +381,6 @@ class TestDedupPerProject:
 
         # Agent responds in gg-manager
         capture.return_value = ["agent: working on task"]
-        get_latest.return_value = ["agent: working on task"]
         extract.return_value = ["agent: working on task"]
         fmt.return_value = "agent: working on task"
         mock_dedup.check_and_add.return_value = True  # First time seen
@@ -721,3 +712,212 @@ class TestFileUpload:
             sent_msg = mock_send.call_args[0][1]
             assert "see the error here" in sent_msg
             assert "photo" in sent_msg.lower()
+
+
+class TestPollChatQueue:
+    """Test that _poll_chat queues wire text/questions across rate-limited polls."""
+
+    @pytest.fixture
+    def queued_adapter(self, tmp_path):
+        """Create adapter with mocked wire extraction and a fake wire path."""
+        state_file = tmp_path / "telegram-chats.json"
+        with (
+            patch("ggchannels.telegram.adapter.capture_tmux", return_value=[]),
+            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True),
+            patch(
+                "ggchannels.telegram.adapter.extract_since_last_input",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.format_for_telegram",
+                side_effect=lambda lines: "\n".join(lines),
+            ),
+            patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
+            patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
+            patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
+            patch(
+                "ggchannels.telegram.adapter._check_single_instance", return_value=True
+            ),
+            patch("ggchannels.telegram.adapter.start_session", return_value=None),
+            patch(
+                "ggchannels.telegram.adapter.detect_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._state_file_for_token",
+                lambda token: state_file,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._sent_log_file_for_token",
+                lambda token: tmp_path / "sent-messages.jsonl",
+            ),
+        ):
+            dedup = MagicMock()
+            dedup.check_and_add.return_value = True
+            mock_get_dedup.return_value = dedup
+
+            from ggchannels.telegram.adapter import TelegramAdapter
+
+            adapter = TelegramAdapter(
+                token="test-token",
+                default_project="gg-voice",
+                cold_start_delay=0.0,
+                poll_interval=999,
+            )
+            adapter.bot = MagicMock()
+            adapter.bot.send_message = AsyncMock()
+            yield adapter, tmp_path
+
+    @pytest.mark.asyncio
+    async def test_queues_text_and_question_when_rate_limited(self, queued_adapter):
+        """New text and a pending question are queued when rate limit is active."""
+        adapter, tmp_path = queued_adapter
+        fake_wire = tmp_path / "fake-wire.jsonl"
+        fake_wire.write_text("{}")
+
+        question = MagicMock()
+        question.text = "What next?"
+        question.question_uuid = "q-1"
+        question.reply_markup = None
+
+        chat = adapter.get_chat(123)
+        chat.last_message = time.time()  # active rate limit
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=fake_wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=["agent response"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_pending_question",
+                return_value=question,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.outgoing_text == ["agent response"]
+        assert chat.outgoing_question is question
+        adapter.bot.send_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_flushes_queued_items_when_rate_limit_cleared(self, queued_adapter):
+        """Queued text is sent on the next poll after the rate limit clears."""
+        adapter, tmp_path = queued_adapter
+        fake_wire = tmp_path / "fake-wire.jsonl"
+        fake_wire.write_text("{}")
+
+        question = MagicMock()
+        question.text = "What next?"
+        question.question_uuid = "q-1"
+        question.reply_markup = None
+
+        chat = adapter.get_chat(123)
+        chat.last_message = time.time()
+
+        text_calls = 0
+        question_calls = 0
+
+        def extract_text(_wire_path):
+            nonlocal text_calls
+            text_calls += 1
+            return ["agent response"] if text_calls == 1 else []
+
+        def extract_question(_wire_path):
+            nonlocal question_calls
+            question_calls += 1
+            return question if question_calls == 1 else None
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=fake_wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                side_effect=extract_text,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_pending_question",
+                side_effect=extract_question,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+            chat.last_message = 0
+            await adapter._poll_chat(123)
+
+        calls = adapter.bot.send_message.call_args_list
+        assert len(calls) == 1
+        assert calls[0].kwargs["text"] == "agent response"
+        assert chat.outgoing_text is None
+        assert chat.outgoing_question is question
+
+    @pytest.mark.asyncio
+    async def test_flushes_question_after_text(self, queued_adapter):
+        """After text is flushed, the queued question is sent on the following poll."""
+        adapter, tmp_path = queued_adapter
+        fake_wire = tmp_path / "fake-wire.jsonl"
+        fake_wire.write_text("{}")
+
+        question = MagicMock()
+        question.text = "What next?"
+        question.question_uuid = "q-1"
+        question.reply_markup = None
+
+        chat = adapter.get_chat(123)
+        chat.last_message = time.time()
+
+        text_calls = 0
+        question_calls = 0
+
+        def extract_text(_wire_path):
+            nonlocal text_calls
+            text_calls += 1
+            return ["agent response"] if text_calls == 1 else []
+
+        def extract_question(_wire_path):
+            nonlocal question_calls
+            question_calls += 1
+            return question if question_calls == 1 else None
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=fake_wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                side_effect=extract_text,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_pending_question",
+                side_effect=extract_question,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+            chat.last_message = 0
+            await adapter._poll_chat(123)
+            chat.last_message = 0
+            await adapter._poll_chat(123)
+
+        calls = adapter.bot.send_message.call_args_list
+        assert len(calls) == 2
+        assert calls[0].kwargs["text"] == "agent response"
+        assert calls[1].kwargs["text"] == "What next?"
+        assert chat.outgoing_text is None
+        assert chat.outgoing_question is None

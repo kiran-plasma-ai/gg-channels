@@ -7,14 +7,12 @@ import tempfile
 from pathlib import Path
 
 import ggchannels.telegram.adapter
-import pytest
-
-from ggchannels.core import AgentState
 from ggchannels.telegram.adapter import (
     WireTailReader,
     WireTailStateReader,
     _detect_wire_state,
     _extract_kimi_wire_text,
+    _get_question_option_label,
     _get_wire_reader,
 )
 
@@ -400,7 +398,7 @@ class TestWireTailStateReader:
         assert reader.is_working() is True
 
         # Truncate to empty
-        with open(path, "w") as f:
+        with open(path, "w"):
             pass
 
         assert reader.is_working() is False
@@ -548,3 +546,125 @@ class TestWireTailStateReader:
         reader = WireTailReader(path)
         assert reader.read_pending_question() is None
 
+
+    def test_optionless_question_returns_plain_text(self) -> None:
+        """An AskUserQuestion with no options should still be sent as text."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "What next?", "options": []}]},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        question = reader.read_pending_question()
+        assert question is not None
+        assert "What next?" in question.text
+        assert question.reply_markup is None
+
+    def test_long_button_text_truncated(self) -> None:
+        """Button text longer than 64 characters should be truncated."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "Pick?", "options": [{"label": "A", "description": "x" * 100}]}]},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        question = reader.read_pending_question()
+        assert question is not None
+        button = question.reply_markup.inline_keyboard[0][0]
+        assert len(button.text) == 64
+
+    def test_multi_question_callback_data(self) -> None:
+        """Callback data should encode both question and option indices."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {"questions": [
+                    {"question": "Q0?", "options": [{"label": "A0"}]},
+                    {"question": "Q1?", "options": [{"label": "A1"}, {"label": "A2"}]},
+                ]},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        question = reader.read_pending_question()
+        assert question is not None
+        keyboard = question.reply_markup.inline_keyboard
+        assert len(keyboard) == 2
+        parts00 = keyboard[0][0].callback_data.split(":")
+        assert parts00[2] == "0" and parts00[3] == "0"
+        parts10 = keyboard[1][0].callback_data.split(":")
+        assert parts10[2] == "1" and parts10[3] == "0"
+        parts11 = keyboard[1][1].callback_data.split(":")
+        assert parts11[2] == "1" and parts11[3] == "1"
+
+    def test_callback_lookup_uses_short_id(self) -> None:
+        """_get_question_option_label should resolve the stable short hash."""
+        events = [
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "Pick?", "options": [{"label": "Yes"}, {"label": "No"}]}]},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        question = reader.read_pending_question()
+        assert question is not None
+        parts = question.reply_markup.inline_keyboard[0][1].callback_data.split(":")
+        short_id, qidx, idx = parts[1], int(parts[2]), int(parts[3])
+        assert _get_question_option_label(path, short_id, qidx, idx) == "No"
+
+    def test_callback_lookup_does_not_mutate_production_reader(self) -> None:
+        """Callback lookup with a fresh reader must not advance the cached reader."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "Pick?", "options": [{"label": "Yes"}]}]},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        cached = _get_wire_reader(path)
+        question = cached.read_pending_question()
+        assert question is not None
+        position_before = cached._position
+        parts = question.reply_markup.inline_keyboard[0][0].callback_data.split(":")
+        _get_question_option_label(path, parts[1], int(parts[2]), int(parts[3]))
+        assert cached._position == position_before
+
+    def test_thread_safe_concurrent_reads(self) -> None:
+        """Concurrent reads on the same reader should not corrupt state."""
+        import threading
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {"type": "content.part", "uuid": "p1", "part": {"type": "text", "text": "A"}}},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        results: list[list[str]] = []
+
+        def read_and_append() -> None:
+            results.append(reader.read())
+
+        threads = [threading.Thread(target=read_and_append) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert any(r == ["A"] for r in results)
