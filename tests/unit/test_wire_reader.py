@@ -447,3 +447,97 @@ class TestWireTailStateReader:
         finally:
             ggchannels.telegram.adapter._find_kimi_wire_path = original_find
 
+    def test_extracts_ask_user_question(self) -> None:
+        """Should extract AskUserQuestion tool calls as formatted text."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {
+                    "questions": [{
+                        "header": "Next step",
+                        "question": "What should I improve?",
+                        "options": [
+                            {"label": "SEO", "description": "Structured data"},
+                            {"label": "Mobile", "description": "Responsive layout"},
+                        ],
+                    }]
+                },
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert len(result) == 1
+        assert "What should I improve?" in result[0]
+        assert "SEO" in result[0]
+        assert "Mobile" in result[0]
+
+    def test_question_not_returned_twice(self) -> None:
+        """AskUserQuestion should be returned only once."""
+        events = [
+            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "name": "AskUserQuestion",
+                "args": {
+                    "questions": [{"question": "What next?", "options": []}]
+                },
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["🤔 What next?"]
+        assert reader.read() == []
+
+    def test_read_pending_question(self) -> None:
+        """read_pending_question returns latest unanswered question."""
+        events = [
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-old",
+                "toolCallId": "q-old",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "Old?", "options": []}]},
+            }},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.result",
+                "toolCallId": "q-old",
+                "result": {"output": "yes"},
+            }},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-new",
+                "toolCallId": "q-new",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "New?", "options": []}]},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert "New?" in reader.read_pending_question()
+        assert "Old?" not in reader.read_pending_question()
+
+    def test_read_pending_question_empty_when_answered(self) -> None:
+        """read_pending_question returns empty when latest question is answered."""
+        events = [
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.call",
+                "uuid": "q-1",
+                "toolCallId": "q-1",
+                "name": "AskUserQuestion",
+                "args": {"questions": [{"question": "What?", "options": []}]},
+            }},
+            {"type": "context.append_loop_event", "event": {
+                "type": "tool.result",
+                "toolCallId": "q-1",
+                "result": {"output": "ok"},
+            }},
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read_pending_question() == ""
+

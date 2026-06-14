@@ -310,6 +310,10 @@ class TestDedupPerProject:
                 return_value=MagicMock(name="IDLE"),
             ),
             patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
                 "ggchannels.telegram.adapter.get_latest_response",
                 return_value=[],
             ) as get_latest,

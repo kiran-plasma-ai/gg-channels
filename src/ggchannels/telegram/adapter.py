@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import tempfile
 import time
@@ -110,6 +111,15 @@ class WireTailReader:
         self._size = 0
         self._events: list[dict] = []
         self._last_returned_hash: str | None = None
+        # Track returned event UUIDs so questions and content parts are only
+        # sent once even if the same text appears in a later turn.
+        self._returned_uuids: set[str] = set()
+        # Track AskUserQuestion answers across prunes so we can tell whether the
+        # latest question is still pending.
+        self._answered_tool_call_ids: set[str] = set()
+        # Tool call/result events are kept unpruned so we can detect pending
+        # questions even after the user sends more messages.
+        self._tool_events: list[dict] = []
         self._reset()
 
     def _reset(self) -> None:
@@ -117,6 +127,9 @@ class WireTailReader:
         self._position = 0
         self._events = []
         self._last_returned_hash = None
+        self._returned_uuids.clear()
+        self._answered_tool_call_ids.clear()
+        self._tool_events = []
         try:
             stat = self.wire_path.stat()
             self._inode = stat.st_ino
@@ -165,38 +178,99 @@ class WireTailReader:
             pass
         return new_events
 
+    def _record_tool_results(self, events: list[dict]) -> None:
+        """Record which AskUserQuestion tool calls have been answered."""
+        for event in events:
+            if event.get("type") != "context.append_loop_event":
+                continue
+            evt = event.get("event", {})
+            evt_type = evt.get("type")
+            if evt_type == "tool.result":
+                tool_call_id = evt.get("toolCallId") or evt.get("parentUuid")
+                if tool_call_id:
+                    self._answered_tool_call_ids.add(tool_call_id)
+                    self._tool_events.append(event)
+            elif evt_type == "tool.call" and evt.get("name") == "AskUserQuestion":
+                self._tool_events.append(event)
+
+    def _format_question(self, evt: dict) -> str:
+        """Format an AskUserQuestion tool call as Telegram text."""
+        args = evt.get("args", {})
+        questions = args.get("questions", [])
+        if not questions:
+            return ""
+
+        parts: list[str] = []
+        for q in questions:
+            header = q.get("header", "").strip()
+            question = q.get("question", "").strip()
+            if header:
+                parts.append(f"**{header}**")
+            if question:
+                parts.append(f"🤔 {question}")
+            for opt in q.get("options", []):
+                label = opt.get("label", "").strip()
+                desc = opt.get("description", "").strip()
+                if label and desc:
+                    parts.append(f"• *{label}* — {desc}")
+                elif label:
+                    parts.append(f"• {label}")
+        return "\n".join(parts)
+
     def _extract_text_from_events(
         self, events: list[dict]
     ) -> tuple[list[str], list[str]]:
-        """Extract live and finalized assistant text from a list of events.
+        """Extract new assistant text and questions from a list of events.
 
-        Returns (finalized_text_parts, live_text_parts).
+        Returns (finalized_text_parts, live_text_and_question_parts).
+        Uses event UUIDs to ensure each content part and question is only
+        returned once, even if the wire file is re-read.
         """
-        live_parts: list[str] = []
         finalized: list[str] = []
+        live: list[str] = []
 
         for event in events:
-            # Live generation events: content.part
-            if event.get("type") == "context.append_loop_event":
-                evt = event.get("event", {})
-                if evt.get("type") == "content.part":
-                    part = evt.get("part", {})
-                    if part.get("type") == "text":
-                        text = part.get("text", "")
-                        if text:
-                            live_parts.append(text)
+            event_type = event.get("type")
 
-            # Finalized assistant messages
-            elif event.get("type") == "context.append_message":
+            if event_type == "context.append_loop_event":
+                evt = event.get("event", {})
+                evt_type = evt.get("type")
+                uuid = evt.get("uuid") or evt.get("toolCallId")
+
+                if evt_type == "content.part":
+                    if uuid and uuid in self._returned_uuids:
+                        continue
+                    part = evt.get("part", {})
+                    if part.get("type") != "text":
+                        continue
+                    text = part.get("text", "")
+                    if not text.strip():
+                        continue
+                    live.append(text)
+                    if uuid:
+                        self._returned_uuids.add(uuid)
+
+                elif evt_type == "tool.call" and evt.get("name") == "AskUserQuestion":
+                    if uuid and uuid in self._returned_uuids:
+                        continue
+                    text = self._format_question(evt)
+                    if not text:
+                        continue
+                    live.append(text)
+                    if uuid:
+                        self._returned_uuids.add(uuid)
+
+            # Finalized assistant messages (used by some wire formats/tests)
+            elif event_type == "context.append_message":
                 msg = event.get("message", {})
                 if msg.get("role") == "assistant":
                     for item in msg.get("content", []):
                         if item.get("type") == "text":
                             text = item.get("text", "")
-                            if text:
+                            if text.strip():
                                 finalized.append(text)
 
-        return finalized, live_parts
+        return finalized, live
 
     @staticmethod
     def _is_real_user_message(event: dict) -> bool:
@@ -234,16 +308,18 @@ class WireTailReader:
         return result
 
     def read(self) -> list[str]:
-        """Read new assistant text from the current turn.
+        """Read new assistant text and questions from the current turn.
 
-        Returns only text that hasn't been returned in a previous call.
-        Uses content hashing to detect truly new responses.
+        Returns only content that hasn't been returned in a previous call.
+        Uses event UUIDs for questions/content parts and content hashing as a
+        safety net to detect truly new responses.
         """
         new_events = self._read_new_events()
-        if not new_events:
+        if not new_events and not self._events:
             return []
 
         self._events.extend(new_events)
+        self._record_tool_results(new_events)
 
         # Extract assistant text from the most recent turn.
         # Skip system-reminder pseudo-messages (they are injected by the agent
@@ -260,27 +336,64 @@ class WireTailReader:
             last_user_idx = 0
 
         start_idx = last_user_idx if last_user_idx >= 0 else 0
-        finalized, live_parts = self._extract_text_from_events(
+        finalized, live = self._extract_text_from_events(
             self._events[start_idx:]
         )
 
-        # Prefer finalized messages over live chunks
-        result = finalized if finalized else live_parts
+        # Prefer finalized messages over live chunks; questions are returned
+        # alongside live chunks so the user sees prompts even when idle.
+        result = finalized if finalized else live
         return self._return_if_new(result)
 
     def read_latest(self) -> list[str]:
-        """Read the latest assistant text regardless of user message boundaries.
+        """Read the latest assistant text and questions regardless of turn.
 
         This is useful when switching to a project and the user wants to see
         the most recent meaningful response, even if it belongs to a previous
-        turn. Content-hash dedup still prevents sending the same text twice.
+        turn. Event UUID tracking prevents sending the same content twice.
         """
         new_events = self._read_new_events()
         self._events.extend(new_events)
+        self._record_tool_results(new_events)
 
-        finalized, live_parts = self._extract_text_from_events(self._events)
-        result = finalized if finalized else live_parts
+        finalized, live = self._extract_text_from_events(self._events)
+        result = finalized if finalized else live
         return self._return_if_new(result)
+
+    def read_pending_question(self) -> str:
+        """Return the latest unanswered AskUserQuestion, if any.
+
+        Scans the unpruned tool-event history so pending questions are still
+        found after the user sends more messages. Marks the returned question
+        as seen so the polling loop won't send it again. Returns an empty
+        string if there is no pending question or if it has already been
+        returned/answered.
+        """
+        new_events = self._read_new_events()
+        self._events.extend(new_events)
+        self._record_tool_results(new_events)
+
+        latest_question: dict | None = None
+        latest_uuid: str | None = None
+
+        for event in self._tool_events:
+            evt = event.get("event", {})
+            if evt.get("type") == "tool.call" and evt.get("name") == "AskUserQuestion":
+                latest_question = evt
+                latest_uuid = evt.get("uuid") or evt.get("toolCallId")
+
+        if not latest_question or not latest_uuid:
+            return ""
+
+        if latest_uuid in self._returned_uuids:
+            return ""
+        if latest_uuid in self._answered_tool_call_ids:
+            return ""
+
+        text = self._format_question(latest_question)
+        if text:
+            self._returned_uuids.add(latest_uuid)
+        return text
 
 
 # Per-project wire reader cache
@@ -475,6 +588,34 @@ def _extract_kimi_wire_text_latest(wire_path: Path) -> list[str]:
     """Extract the latest assistant text regardless of turn boundaries."""
     reader = _get_wire_reader(wire_path)
     return reader.read_latest()
+
+
+def _extract_kimi_wire_pending_question(wire_path: Path) -> str:
+    """Return the latest unanswered AskUserQuestion from the wire, if any."""
+    reader = _get_wire_reader(wire_path)
+    return reader.read_pending_question()
+
+
+# tmux prompt/status lines that should never be sent as a "response"
+_PROMPT_LINE_PATTERNS = [
+    re.compile(r"^[│╭╰]\s*[>\$#]\s*[│╰╯]\s*$"),  # │ > │  or  ╰─ > ╯
+    re.compile(r"yolo\s+K[0-9]"),  # yolo  K2.7 Code thinking
+    re.compile(r"context:\s*\d+\.\d+%"),  # context: 58.1%
+    re.compile(r"ctrl-[a-z]:"),  # ctrl-o: expand tool output
+]
+
+
+def _filter_prompt_lines(lines: list[str]) -> list[str]:
+    """Remove raw tmux prompt/status lines that are not agent output."""
+    filtered: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(pattern.search(stripped) for pattern in _PROMPT_LINE_PATTERNS):
+            continue
+        filtered.append(line)
+    return filtered
 
 
 # ---------------------------------------------------------------------------
@@ -1149,29 +1290,22 @@ class TelegramAdapter:
             # Use our incremental wire tail reader for state detection. This avoids
             # gg-core's detect_state() which reads the entire growing wire.jsonl
             # every poll (the 73MB websites wire file was being fully read each time).
-            # OPTIMIZATION: Only read wire when we might need to send something.
-            # When idle with no pending message, skip even the incremental wire read.
+            # We always run this because a kimi session may be idle at the prompt but
+            # still have a pending question in the wire that needs to be sent.
             agent_working = False
             state_source = "idle"
-            if chat.waiting_since or not self._is_agent_actually_idle(full_lines):
-                try:
-                    agent_state = await loop.run_in_executor(
-                        None, _detect_wire_state, chat.project
-                    )
-                    agent_working = agent_state == AgentState.WORKING
-                    state_source = "wire"
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # Fallback to tmux-based detection if wire read fails
-                    agent_working = detect_state_from_lines(full_lines) == AgentState.WORKING
-                    state_source = "tmux"
-            else:
-                # Agent is idle at prompt, no pending message — skip wire read
-                agent_working = False
-                _vdebug(
-                    f"Chat {chat_id}: skipping wire read, agent idle with no pending message"
+            try:
+                agent_state = await loop.run_in_executor(
+                    None, _detect_wire_state, chat.project
                 )
+                agent_working = agent_state == AgentState.WORKING
+                state_source = "wire"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Fallback to tmux-based detection if wire read fails
+                agent_working = detect_state_from_lines(full_lines) == AgentState.WORKING
+                state_source = "tmux"
 
             _vdebug(
                 f"Chat {chat_id}: state={('WORKING' if agent_working else 'IDLE')} "
@@ -1232,52 +1366,49 @@ class TelegramAdapter:
                     chat.waiting_since = None  # Clear to prevent spam
 
             # Extract response once and reuse for both file detection and sending.
-            # Try incremental wire reader first, then gateway wire, then tmux fallback.
-            # OPTIMIZATION: Only attempt wire extraction when agent is working or
-            # we have a pending message. When idle with nothing pending, skip the
-            # expensive wire read entirely.
+            # Always try the incremental wire reader first: it is the authoritative
+            # source for kimi sessions and also catches AskUserQuestion prompts while
+            # the agent is idle. Only fall back to brittle tmux extraction for
+            # non-kimi sessions or when there is no wire file at all.
             cleaned: list[str] = []
             extraction_source = "none"
-            if agent_working or chat.waiting_since is not None:
-                # Try kimi-code wire with incremental tail reader (avoids re-reading
-                # the entire growing file every poll)
-                try:
-                    wire_path = await loop.run_in_executor(
-                        None, _find_kimi_wire_path, chat.project
+            wire_path: Path | None = None
+            try:
+                wire_path = await loop.run_in_executor(
+                    None, _find_kimi_wire_path, chat.project
+                )
+                if wire_path is not None and wire_path.exists():
+                    cleaned = await loop.run_in_executor(
+                        None, _extract_kimi_wire_text, wire_path
                     )
-                    if wire_path is not None:
-                        cleaned = await loop.run_in_executor(
-                            None, _extract_kimi_wire_text, wire_path
+                    if cleaned:
+                        extraction_source = "kimi-wire-tail"
+                        _vdebug(
+                            f"Chat {chat_id}: extracted {len(cleaned)} lines from kimi wire (tail)"
                         )
-                        if cleaned:
-                            extraction_source = "kimi-wire-tail"
-                            _vdebug(
-                                f"Chat {chat_id}: extracted {len(cleaned)} lines from kimi wire (tail)"
-                            )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _vdebug(f"Chat {chat_id}: kimi wire tail read failed: {e}")
+
+            # Fallback to tmux extraction only when:
+            # - we have a pending message from the user,
+            # - no wire file exists for this session,
+            # - and the extracted tmux text looks meaningful (not just a prompt line).
+            if not cleaned and chat.waiting_since is not None and (
+                wire_path is None or not wire_path.exists()
+            ):
+                try:
+                    cleaned = await loop.run_in_executor(
+                        None, extract_since_last_input, full_lines, chat.agent
+                    )
+                    cleaned = _filter_prompt_lines(cleaned)
+                    if cleaned:
+                        extraction_source = "tmux"
                 except asyncio.CancelledError:
                     raise
-                except Exception as e:
-                    _vdebug(f"Chat {chat_id}: kimi wire tail read failed: {e}")
-
-                # Fallback to tmux extraction only when we have a pending message
-                # and no wire source produced content. This fallback is a last resort
-                # because tmux parsing is brittle and can leak internal TUI lines.
-                if not cleaned and chat.waiting_since is not None:
-                    try:
-                        cleaned = await loop.run_in_executor(
-                            None, extract_since_last_input, full_lines, chat.agent
-                        )
-                        if cleaned:
-                            extraction_source = "tmux"
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        cleaned = []
-            else:
-                # Agent is idle at prompt, no pending message — skip ALL extraction
-                _vdebug(
-                    f"Chat {chat_id}: skipping all extraction, agent idle with no pending message"
-                )
+                except Exception:
+                    cleaned = []
 
             _vdebug(
                 f"Chat {chat_id}: extraction_source={extraction_source} "
@@ -1596,19 +1727,39 @@ class TelegramAdapter:
                     parse_mode="Markdown",
                 )
 
-            # If the agent is already working in this session, let the user know
-            # so the Telegram side understands why output may be delayed.
-            # We do NOT send the latest idle response here because wire-based
-            # "latest text" can be stale compared to the current tmux state
-            # (e.g. the agent may have done more tool-work after producing that
-            # text). Sending stale content is confusing. New output is delivered
-            # by the polling loop.
+            # If the agent has a pending question, send it so the user can answer.
+            # Otherwise, if the agent is working, let them know output is coming.
+            # We deliberately do NOT send the latest idle text response here,
+            # because wire-based "latest text" can be stale compared to the live
+            # tmux state (e.g. the agent may have done more tool work after
+            # producing that text).
             try:
                 loop = asyncio.get_running_loop()
                 agent_state = await loop.run_in_executor(
                     None, _detect_wire_state, project
                 )
-                if agent_state == AgentState.WORKING:
+
+                pending_question = ""
+                try:
+                    wire_path = await loop.run_in_executor(
+                        None, _find_kimi_wire_path, project
+                    )
+                    if wire_path is not None and wire_path.exists():
+                        pending_question = await loop.run_in_executor(
+                            None, _extract_kimi_wire_pending_question, wire_path
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+                if pending_question:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=f"📋 The agent is waiting for input in `{project}`:\n\n{pending_question}",
+                        parse_mode="Markdown",
+                    )
+                elif agent_state == AgentState.WORKING:
                     await context.bot.send_message(
                         chat_id=chat_id,
                         text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
