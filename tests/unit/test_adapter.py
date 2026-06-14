@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -60,7 +61,14 @@ class TestSwitchBehavior:
                 "ggchannels.telegram.adapter.detect_state",
                 return_value=MagicMock(name="IDLE"),
             ),
-            patch("ggchannels.telegram.adapter._STATE_FILE", state_file),
+            patch(
+                "ggchannels.telegram.adapter._state_file_for_token",
+                lambda token: state_file,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._sent_log_file_for_token",
+                lambda token: tmp_path / "sent-messages.jsonl",
+            ),
         ):
             from ggchannels.telegram.adapter import TelegramAdapter
 
@@ -101,12 +109,20 @@ class TestSwitchBehavior:
         mocks["dedup"].check_and_add.assert_not_called()
 
     @pytest.mark.anyio
-    async def test_seed_dedup_seeds_with_wire_response(self, fresh_adapter):
+    async def test_seed_dedup_seeds_with_wire_response(self, fresh_adapter, tmp_path):
         """_seed_dedup seeds dedup with wire response."""
         adapter, mocks = fresh_adapter
-        with patch(
-            "ggchannels.telegram.adapter.get_latest_response",
-            return_value=["existing1", "existing2"],
+        fake_wire = tmp_path / "fake-wire.jsonl"
+        fake_wire.write_text("{}")
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=fake_wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text_latest",
+                return_value=["existing1", "existing2"],
+            ),
         ):
             chat = adapter.get_chat(123)
             await adapter._seed_dedup(chat)

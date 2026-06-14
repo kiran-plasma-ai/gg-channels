@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import functools
 import hashlib
 import json
 import logging
@@ -621,29 +620,18 @@ _MAX_TYPING_DURATION = 120
 
 # Where to persist chat-to-project mappings across restarts
 _STATE_DIR = Path.home() / ".cache" / "gg-channels"
-_STATE_FILE = _STATE_DIR / "telegram-chats.json"
-# Log of messages sent by the bot (for debugging stream mismatches)
-_SENT_LOG_FILE = _STATE_DIR / "sent-messages.jsonl"
 
 
-def _log_sent_message(chat_id: int, project: str, text: str) -> None:
-    """Append a sent-message record to the debug log.
+def _state_file_for_token(token: str) -> Path:
+    """Return the token-scoped state file path."""
+    token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+    return _STATE_DIR / f"telegram-chats-{token_hash}.json"
 
-    This log lets operators compare what the bot sent to Telegram against
-    what was detected in the wire stream.
-    """
-    try:
-        _STATE_DIR.mkdir(parents=True, exist_ok=True)
-        record = {
-            "ts": time.time(),
-            "chat_id": chat_id,
-            "project": project,
-            "text": text,
-        }
-        with open(_SENT_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except Exception as e:
-        logger.debug(f"Failed to log sent message: {e}")
+
+def _sent_log_file_for_token(token: str) -> Path:
+    """Return the token-scoped sent-messages log path."""
+    token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+    return _STATE_DIR / f"sent-messages-{token_hash}.jsonl"
 
 
 @dataclass
@@ -725,6 +713,11 @@ class TelegramAdapter:
         self.cold_start_delay = cold_start_delay
         self.include_prefix = include_prefix
 
+        # Token-scoped state and log files so multiple bots on the same host
+        # do not clobber each other's chat mappings and sent-message logs.
+        self._state_file = _state_file_for_token(token)
+        self._sent_log_file = _sent_log_file_for_token(token)
+
         self.bot: Bot | None = None
         self.app: Application | None = None
 
@@ -756,12 +749,27 @@ class TelegramAdapter:
         if not _check_single_instance(token):
             raise RuntimeError("Another Telegram bot instance is already running")
 
+    def _log_sent_message(self, chat_id: int, project: str, text: str) -> None:
+        """Append a sent-message record to the token-scoped debug log."""
+        try:
+            _STATE_DIR.mkdir(parents=True, exist_ok=True)
+            record = {
+                "ts": time.time(),
+                "chat_id": chat_id,
+                "project": project,
+                "text": text,
+            }
+            with open(self._sent_log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.debug(f"Failed to log sent message: {e}")
+
     def _load_chats(self) -> None:
         """Load persisted chat state from disk."""
         try:
-            if not _STATE_FILE.exists():
+            if not self._state_file.exists():
                 return
-            with open(_STATE_FILE, "r", encoding="utf-8") as f:
+            with open(self._state_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if not isinstance(data, list):
                 return
@@ -774,7 +782,7 @@ class TelegramAdapter:
                     logger.warning(f"Failed to load chat state item: {e}")
             if self.chats:
                 logger.info(
-                    f"Restored {len(self.chats)} chat(s) from state file: {_STATE_FILE}"
+                    f"Restored {len(self.chats)} chat(s) from state file: {self._state_file}"
                 )
         except Exception as e:
             logger.warning(f"Failed to load chat state: {e}")
@@ -784,7 +792,7 @@ class TelegramAdapter:
         try:
             _STATE_DIR.mkdir(parents=True, exist_ok=True)
             data = [chat.to_dict() for chat in self.chats.values()]
-            with open(_STATE_FILE, "w", encoding="utf-8") as f:
+            with open(self._state_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
         except Exception as e:
             logger.warning(f"Failed to save chat state: {e}")
@@ -800,22 +808,32 @@ class TelegramAdapter:
         return self.chats[chat_id]
 
     async def _seed_dedup(self, chat: ChatState) -> None:
-        """Seed dedup for a chat's project to prevent flood on connect/switch."""
+        """Seed dedup for a chat's project to prevent flood on connect/switch.
+
+        Uses the incremental wire reader to seed dedup without re-reading the
+        entire wire file. Falls back to tmux extraction only if no wire exists.
+        """
+        wire_path = _find_kimi_wire_path(chat.project)
+        if wire_path is not None and wire_path.exists():
+            try:
+                cleaned = _extract_kimi_wire_text_latest(wire_path)
+                for line in cleaned:
+                    get_dedup().check_and_add(chat.project, line)
+                return
+            except Exception:
+                pass
+
+        # Fallback to tmux extraction
         loop = asyncio.get_running_loop()
         try:
+            current_lines = await loop.run_in_executor(
+                None, capture_tmux, chat.project, 500
+            )
             cleaned = await loop.run_in_executor(
-                None, lambda: get_latest_response(chat.project, agent=chat.agent)
+                None, extract_since_last_input, current_lines, chat.agent
             )
         except Exception:
-            try:
-                current_lines = await loop.run_in_executor(
-                    None, capture_tmux, chat.project, 500
-                )
-                cleaned = await loop.run_in_executor(
-                    None, extract_since_last_input, current_lines, chat.agent
-                )
-            except Exception:
-                cleaned = []
+            cleaned = []
         for line in cleaned:
             get_dedup().check_and_add(chat.project, line)
 
@@ -1313,7 +1331,7 @@ class TelegramAdapter:
                 return
 
             try:
-                _log_sent_message(chat_id, chat.project, text)
+                self._log_sent_message(chat_id, chat.project, text)
                 await self.bot.send_message(
                     chat_id=chat_id,
                     text=text,
@@ -1440,7 +1458,8 @@ class TelegramAdapter:
                 "⚠️ Message was delivered but the AI agent is not responding.\n\n"
                 "The agent may be:\n"
                 "• Still loading/warming up (wait longer)\n"
-                "• Stuck at a prompt (check with: tmux attach -t {project})\n"
+                "• Stuck at a prompt (check with: tmux attach -t "
+                f"{project})\n"
                 "• Disconnected from the API"
             )
         else:
@@ -1566,58 +1585,61 @@ class TelegramAdapter:
 
             await self.set_chat_project(chat_id, project)
 
-        if started:
-            await update.message.reply_text(
-                f"✅ Started and switched to project: `{project}`",
-                parse_mode="Markdown",
-            )
-        else:
-            await update.message.reply_text(
-                f"Switched to project: `{project}`",
-                parse_mode="Markdown",
-            )
-
-        # If the agent is already working in this session, let the user know
-        # so the Telegram side understands why output may be delayed.
-        # If the agent is idle, send the latest meaningful response so the
-        # Telegram side sees the current state of the session.
-        try:
-            loop = asyncio.get_running_loop()
-            agent_state = await loop.run_in_executor(
-                None, _detect_wire_state, project
-            )
-            if agent_state == AgentState.WORKING:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
+            if started:
+                await update.message.reply_text(
+                    f"✅ Started and switched to project: `{project}`",
                     parse_mode="Markdown",
                 )
             else:
-                # Agent is idle — send latest response so Telegram shows current state.
-                wire_path = _find_kimi_wire_path(project)
-                if wire_path is not None:
-                    cleaned = await loop.run_in_executor(
-                        None, _extract_kimi_wire_text_latest, wire_path
+                await update.message.reply_text(
+                    f"Switched to project: `{project}`",
+                    parse_mode="Markdown",
+                )
+
+            # If the agent is already working in this session, let the user know
+            # so the Telegram side understands why output may be delayed.
+            # If the agent is idle, send the latest meaningful response so the
+            # Telegram side sees the current state of the session.
+            # All of this is done inside the chat lock to avoid racing with the
+            # background poll loop (which also uses the cached wire readers).
+            try:
+                loop = asyncio.get_running_loop()
+                agent_state = await loop.run_in_executor(
+                    None, _detect_wire_state, project
+                )
+                if agent_state == AgentState.WORKING:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
+                        parse_mode="Markdown",
                     )
-                    if cleaned:
-                        text = format_for_telegram(cleaned)
-                        if text:
-                            # Seed dedup so the poll loop does not resend it
-                            dedup = get_dedup()
-                            for line in cleaned:
-                                dedup.check_and_add(project, line)
-                            await context.bot.send_message(
-                                chat_id=chat_id,
-                                text=text,
-                                disable_web_page_preview=True,
-                            )
-                            chat = self.get_chat(chat_id)
-                            chat.messages_sent += 1
-                            _log_sent_message(chat_id, project, text)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+                else:
+                    # Agent is idle — send latest response so Telegram shows current state.
+                    wire_path = _find_kimi_wire_path(project)
+                    if wire_path is not None:
+                        cleaned = await loop.run_in_executor(
+                            None, _extract_kimi_wire_text_latest, wire_path
+                        )
+                        if cleaned:
+                            text = format_for_telegram(cleaned)
+                            if text:
+                                # Seed dedup so the poll loop does not resend it
+                                dedup = get_dedup()
+                                for line in cleaned:
+                                    dedup.check_and_add(project, line)
+                                await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=text,
+                                    disable_web_page_preview=True,
+                                )
+                                chat = self.get_chat(chat_id)
+                                chat.messages_sent += 1
+                                chat.last_message = time.time()
+                                self._log_sent_message(chat_id, project, text)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
         """Handle /projects command."""
@@ -1676,7 +1698,11 @@ class TelegramAdapter:
         )
 
     async def _handle_diagnose(self, update: Update, context: CallbackContext) -> None:
-        """Handle /diagnose command — show what the bot sees vs. what it would send."""
+        """Handle /diagnose command — show what the bot sees vs. what it would send.
+
+        Uses fresh read-only wire readers and never mutates the production
+        dedup cache, so diagnostics cannot suppress real messages.
+        """
         assert update.effective_chat is not None
         chat_id = update.effective_chat.id
         chat = self.get_chat(chat_id)
@@ -1694,26 +1720,30 @@ class TelegramAdapter:
             f"Agent: `{chat.agent}`",
         ]
 
-        # Wire path and state
+        # Wire path and state — use a fresh reader so we don't advance the
+        # production reader's position or _last_returned_hash.
         wire_path = _find_kimi_wire_path(project)
         if wire_path:
-            lines.append(f"Wire path: `{wire_path}`")
+            lines.append(f"Wire found: `yes`")
             try:
                 size = wire_path.stat().st_size
                 lines.append(f"Wire size: `{size:,} bytes`")
-                state = await loop.run_in_executor(None, _detect_wire_state, project)
-                lines.append(f"Wire state: `{'WORKING' if state == AgentState.WORKING else 'IDLE'}`")
+                # Fresh state reader for diagnostics
+                state_reader = WireTailStateReader(wire_path)
+                is_working = await loop.run_in_executor(None, state_reader.is_working)
+                lines.append(f"Wire state: `{'WORKING' if is_working else 'IDLE'}`")
             except Exception as e:
                 lines.append(f"Wire state error: `{e}`")
         else:
-            lines.append("Wire path: *not found*")
+            lines.append("Wire found: `no`")
 
-        # Wire extraction
+        # Wire extraction — fresh reader, read-only
         wire_extracted: list[str] = []
         if wire_path:
             try:
+                fresh_reader = WireTailReader(wire_path)
                 wire_extracted = await loop.run_in_executor(
-                    None, _extract_kimi_wire_text, wire_path
+                    None, fresh_reader.read_latest
                 )
                 lines.append(f"Wire extracted lines: `{len(wire_extracted)}`")
                 if wire_extracted:
@@ -1736,16 +1766,17 @@ class TelegramAdapter:
         except Exception as e:
             lines.append(f"Tmux extraction error: `{e}`")
 
-        # Dedup state
+        # Dedup state — read-only, do not register anything
         dedup = get_dedup()
-        project_hashes = dedup._seen.get(project, set())
+        project_hashes = dedup._seen.get(project, deque())
         lines.append(f"Dedup entries for project: `{len(project_hashes)}`")
 
-        # Would-send analysis
+        # Would-send analysis — read-only membership test
         candidates = wire_extracted if wire_extracted else tmux_extracted
+        seen_hashes = set(project_hashes)
         new_candidates: list[str] = []
         for line in candidates:
-            if dedup.check_and_add(project, line):
+            if dedup._hash(line) not in seen_hashes:
                 new_candidates.append(line)
         lines.append(f"Would send now: `{len(new_candidates)}` new lines")
         if new_candidates:

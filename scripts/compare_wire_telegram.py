@@ -33,26 +33,36 @@ from ggchannels.telegram.adapter import (
 )
 
 
-def _load_sent_messages(project: str, log_file: Path, limit: int = 10) -> list[dict]:
-    """Load recent sent messages for a project from the bot's log."""
-    if not log_file.exists():
+def _find_sent_log_files() -> list[Path]:
+    """Find all token-scoped sent-message logs."""
+    log_dir = Path.home() / ".cache" / "gg-channels"
+    if not log_dir.exists():
         return []
+    return sorted(
+        log_dir.glob("sent-messages-*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
 
+
+def _load_sent_messages(project: str, log_files: list[Path], limit: int = 10) -> list[dict]:
+    """Load recent sent messages for a project from all token-scoped logs."""
     messages: list[dict] = []
-    try:
-        with open(log_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                    if record.get("project") == project:
-                        messages.append(record)
-                except json.JSONDecodeError:
-                    continue
-    except OSError:
-        return []
+    for log_file in log_files:
+        try:
+            with open(log_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                        if record.get("project") == project:
+                            messages.append(record)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            continue
 
     # Return most recent first
     messages.sort(key=lambda r: r.get("ts", 0), reverse=True)
@@ -110,9 +120,9 @@ def main() -> int:
     print(f"Wire state: {state.name}")
     print()
 
-    # Read current wire output (fresh reader = latest response)
+    # Read current wire output (fresh reader = latest response regardless of turn)
     reader = WireTailReader(wire_path)
-    wire_content = reader.read()
+    wire_content = reader.read_latest()
 
     print("-" * 70)
     print(" WIRE OUTPUT (what the bot detects)")
@@ -120,9 +130,9 @@ def main() -> int:
     print(_format_lines(wire_content, args.max_chars))
     print()
 
-    # Read sent messages log
-    log_file = Path.home() / ".cache" / "gg-channels" / "sent-messages.jsonl"
-    sent = _load_sent_messages(args.project, log_file, args.limit)
+    # Read sent messages logs (token-scoped)
+    log_files = _find_sent_log_files()
+    sent = _load_sent_messages(args.project, log_files, args.limit)
 
     print("-" * 70)
     print(f" TELEGRAM MESSAGES SENT BY BOT ({len(sent)} recent)")
