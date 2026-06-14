@@ -1598,10 +1598,11 @@ class TelegramAdapter:
 
             # If the agent is already working in this session, let the user know
             # so the Telegram side understands why output may be delayed.
-            # If the agent is idle, send the latest meaningful response so the
-            # Telegram side sees the current state of the session.
-            # All of this is done inside the chat lock to avoid racing with the
-            # background poll loop (which also uses the cached wire readers).
+            # We do NOT send the latest idle response here because wire-based
+            # "latest text" can be stale compared to the current tmux state
+            # (e.g. the agent may have done more tool-work after producing that
+            # text). Sending stale content is confusing. New output is delivered
+            # by the polling loop.
             try:
                 loop = asyncio.get_running_loop()
                 agent_state = await loop.run_in_executor(
@@ -1613,29 +1614,6 @@ class TelegramAdapter:
                         text=f"🔄 Agent is currently working in `{project}`. I'll send the output when it's ready.",
                         parse_mode="Markdown",
                     )
-                else:
-                    # Agent is idle — send latest response so Telegram shows current state.
-                    wire_path = _find_kimi_wire_path(project)
-                    if wire_path is not None:
-                        cleaned = await loop.run_in_executor(
-                            None, _extract_kimi_wire_text_latest, wire_path
-                        )
-                        if cleaned:
-                            text = format_for_telegram(cleaned)
-                            if text:
-                                # Seed dedup so the poll loop does not resend it
-                                dedup = get_dedup()
-                                for line in cleaned:
-                                    dedup.check_and_add(project, line)
-                                await context.bot.send_message(
-                                    chat_id=chat_id,
-                                    text=text,
-                                    disable_web_page_preview=True,
-                                )
-                                chat = self.get_chat(chat_id)
-                                chat.messages_sent += 1
-                                chat.last_message = time.time()
-                                self._log_sent_message(chat_id, project, text)
             except asyncio.CancelledError:
                 raise
             except Exception:
