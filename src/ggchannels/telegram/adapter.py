@@ -219,7 +219,7 @@ class WireTailReader:
             header = q.get("header", "").strip()
             question = q.get("question", "").strip()
             if header:
-                parts.append(f"**{header}**")
+                parts.append(header)
             if question:
                 parts.append(f"🤔 {question}")
 
@@ -236,7 +236,7 @@ class WireTailReader:
                 row.append(InlineKeyboardButton(button_text, callback_data=callback_data))
                 # Display the option label/description in the message body too
                 if desc:
-                    parts.append(f"• *{label}* — {desc}")
+                    parts.append(f"• {label} — {desc}")
                 else:
                     parts.append(f"• {label}")
             if row:
@@ -1555,7 +1555,6 @@ class TelegramAdapter:
                             chat_id=chat_id,
                             text=chat.outgoing_question.text,
                             reply_markup=chat.outgoing_question.reply_markup,
-                            parse_mode="Markdown",
                             disable_web_page_preview=True,
                         )
                         chat.last_message = now
@@ -1864,9 +1863,8 @@ class TelegramAdapter:
                 if pending_question:
                     await context.bot.send_message(
                         chat_id=chat_id,
-                        text=f"📋 The agent is waiting for input in `{project}`:\n\n{pending_question.text}",
+                        text=f"📋 The agent is waiting for input in {project}:\n\n{pending_question.text}",
                         reply_markup=pending_question.reply_markup,
-                        parse_mode="Markdown",
                     )
                     chat.last_message = time.time()
                     chat.outgoing_question = None
