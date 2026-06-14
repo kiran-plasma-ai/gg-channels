@@ -14,7 +14,6 @@ import os
 import re
 import signal
 import tempfile
-import threading
 import time
 from collections import deque
 from contextlib import suppress
@@ -130,9 +129,6 @@ class WireTailReader:
         # Tool call/result events are kept unpruned so we can detect pending
         # questions even after the user sends more messages.
         self._tool_events: list[dict] = []
-        # The reader is accessed from the poll loop and from callback handlers,
-        # both via run_in_executor. Protect mutable state with a lock.
-        self._lock = threading.Lock()
         self._reset()
 
     def _reset(self) -> None:
@@ -234,9 +230,7 @@ class WireTailReader:
                 if not label:
                     continue
                 # Show description as the button text when available, otherwise label
-                button_text = desc if desc else label
-                # Telegram button text is limited to 64 characters
-                button_text = button_text[:64]
+                button_text = (desc if desc else label)[:64]
                 # Callback data: q:<short_id>:<question_index>:<option_index>
                 callback_data = f"q:{short_id}:{qidx}:{idx}"
                 row.append(InlineKeyboardButton(button_text, callback_data=callback_data))
@@ -345,37 +339,36 @@ class WireTailReader:
         Uses event UUIDs for questions/content parts and content hashing as a
         safety net to detect truly new responses.
         """
-        with self._lock:
-            new_events = self._read_new_events()
-            if not new_events and not self._events:
-                return []
+        new_events = self._read_new_events()
+        if not new_events and not self._events:
+            return []
 
-            self._events.extend(new_events)
-            self._record_tool_results(new_events)
+        self._events.extend(new_events)
+        self._record_tool_results(new_events)
 
-            # Extract assistant text from the most recent turn.
-            # Skip system-reminder pseudo-messages (they are injected by the agent
-            # framework and are not real user input, so they should not reset the
-            # current response window).
-            last_user_idx = self._find_last_real_user_idx()
+        # Extract assistant text from the most recent turn.
+        # Skip system-reminder pseudo-messages (they are injected by the agent
+        # framework and are not real user input, so they should not reset the
+        # current response window).
+        last_user_idx = self._find_last_real_user_idx()
 
-            # MEMORY FIX: Prune events before the last user message.
-            # Events before the last user message are irrelevant for future
-            # extraction — we only care about the current turn. This prevents
-            # unbounded memory growth as the wire file grows over a long session.
-            if last_user_idx > 0:
-                self._events = self._events[last_user_idx:]
-                last_user_idx = 0
+        # MEMORY FIX: Prune events before the last user message.
+        # Events before the last user message are irrelevant for future
+        # extraction — we only care about the current turn. This prevents
+        # unbounded memory growth as the wire file grows over a long session.
+        if last_user_idx > 0:
+            self._events = self._events[last_user_idx:]
+            last_user_idx = 0
 
-            start_idx = last_user_idx if last_user_idx >= 0 else 0
-            finalized, live = self._extract_text_from_events(
-                self._events[start_idx:]
-            )
+        start_idx = last_user_idx if last_user_idx >= 0 else 0
+        finalized, live = self._extract_text_from_events(
+            self._events[start_idx:]
+        )
 
-            # Prefer finalized messages over live chunks; questions are returned
-            # alongside live chunks so the user sees prompts even when idle.
-            result = finalized if finalized else live
-            return self._return_if_new(result)
+        # Prefer finalized messages over live chunks; questions are returned
+        # alongside live chunks so the user sees prompts even when idle.
+        result = finalized if finalized else live
+        return self._return_if_new(result)
 
     def read_latest(self) -> list[str]:
         """Read the latest assistant text and questions regardless of turn.
@@ -384,14 +377,13 @@ class WireTailReader:
         the most recent meaningful response, even if it belongs to a previous
         turn. Event UUID tracking prevents sending the same content twice.
         """
-        with self._lock:
-            new_events = self._read_new_events()
-            self._events.extend(new_events)
-            self._record_tool_results(new_events)
+        new_events = self._read_new_events()
+        self._events.extend(new_events)
+        self._record_tool_results(new_events)
 
-            finalized, live = self._extract_text_from_events(self._events)
-            result = finalized if finalized else live
-            return self._return_if_new(result)
+        finalized, live = self._extract_text_from_events(self._events)
+        result = finalized if finalized else live
+        return self._return_if_new(result)
 
     def read_pending_question(self) -> WireQuestion | None:
         """Return the latest unanswered AskUserQuestion, if any.
@@ -401,32 +393,31 @@ class WireTailReader:
         as seen so the polling loop won't send it again. Returns None if there
         is no pending question or if it has already been returned/answered.
         """
-        with self._lock:
-            new_events = self._read_new_events()
-            self._events.extend(new_events)
-            self._record_tool_results(new_events)
+        new_events = self._read_new_events()
+        self._events.extend(new_events)
+        self._record_tool_results(new_events)
 
-            latest_question: dict | None = None
-            latest_uuid: str | None = None
+        latest_question: dict | None = None
+        latest_uuid: str | None = None
 
-            for event in self._tool_events:
-                evt = event.get("event", {})
-                if evt.get("type") == "tool.call" and evt.get("name") == "AskUserQuestion":
-                    latest_question = evt
-                    latest_uuid = evt.get("uuid") or evt.get("toolCallId")
+        for event in self._tool_events:
+            evt = event.get("event", {})
+            if evt.get("type") == "tool.call" and evt.get("name") == "AskUserQuestion":
+                latest_question = evt
+                latest_uuid = evt.get("uuid") or evt.get("toolCallId")
 
-            if not latest_question or not latest_uuid:
-                return None
+        if not latest_question or not latest_uuid:
+            return None
 
-            if latest_uuid in self._returned_uuids:
-                return None
-            if latest_uuid in self._answered_tool_call_ids:
-                return None
+        if latest_uuid in self._returned_uuids:
+            return None
+        if latest_uuid in self._answered_tool_call_ids:
+            return None
 
-            question = self._format_question(latest_question)
-            if question:
-                self._returned_uuids.add(latest_uuid)
-            return question
+        question = self._format_question(latest_question)
+        if question:
+            self._returned_uuids.add(latest_uuid)
+        return question
 
 
 # Per-project wire reader cache
@@ -1581,10 +1572,7 @@ class TelegramAdapter:
                         logger.error(f"Failed to send question to {chat_id}: {e}")
                         chat.errors_seen += 1
                     finally:
-                        # Only clear if send succeeded? We clear regardless;
-                        # if it failed, the reader's dedup already suppressed
-                        # re-extraction. This matches previous behavior; the
-                        # queue only fixes rate-limit drops.
+                        # ponytail: dropping failed sends; add retry queue if Telegram errors become common
                         chat.outgoing_question = None
 
             # If agent is idle and there's nothing left to send, clear waiting state

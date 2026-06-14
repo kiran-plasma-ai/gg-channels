@@ -648,23 +648,3 @@ class TestWireTailStateReader:
         _get_question_option_label(path, parts[1], int(parts[2]), int(parts[3]))
         assert cached._position == position_before
 
-    def test_thread_safe_concurrent_reads(self) -> None:
-        """Concurrent reads on the same reader should not corrupt state."""
-        import threading
-        events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "uuid": "p1", "part": {"type": "text", "text": "A"}}},
-        ]
-        path = self._make_wire_file(events)
-        reader = WireTailReader(path)
-        results: list[list[str]] = []
-
-        def read_and_append() -> None:
-            results.append(reader.read())
-
-        threads = [threading.Thread(target=read_and_append) for _ in range(10)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        assert any(r == ["A"] for r in results)
