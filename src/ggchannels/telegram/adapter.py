@@ -1526,6 +1526,7 @@ class TelegramAdapter:
                             chat.last_message = now
                             chat.messages_sent += 1
                             _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
+                            logger.info(f"Sent text to chat {chat_id}: {text[:100]}")
                             # Clear waiting state when we get a response
                             chat.waiting_since = None
                             chat.typing_start = None
@@ -1561,6 +1562,9 @@ class TelegramAdapter:
                         chat.messages_sent += 1
                         _vdebug(
                             f"Sent question to chat {chat_id}: {chat.outgoing_question.text[:50]}"
+                        )
+                        logger.info(
+                            f"Sent question to chat {chat_id}: {chat.outgoing_question.text[:100]}"
                         )
                         if not agent_working:
                             chat.waiting_since = None
@@ -2516,6 +2520,7 @@ class TelegramAdapter:
                 chat.waiting_since = time.time()
                 chat.last_typing = time.time()
                 chat.typing_start = time.time()
+                self._save_chats()
             else:
                 logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
                 # Try to start the session and retry
@@ -2528,6 +2533,7 @@ class TelegramAdapter:
                         chat.waiting_since = time.time()
                         chat.last_typing = time.time()
                         chat.typing_start = time.time()
+                        self._save_chats()
                         await update.message.reply_text(
                             f"✅ Started `{project}` and sent your message."
                         )
