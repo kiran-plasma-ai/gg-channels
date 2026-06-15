@@ -92,15 +92,15 @@ install:
 	@echo "  3. Check status: make status"
 
 start:
-	@systemctl --user start gg-telegram gg-voice 2>/dev/null && \
+	@systemctl --user start gg-telegram gg-voice gg-telegram-docent 2>/dev/null && \
 		echo "Started" || echo "Failed to start"
 
 stop:
-	@systemctl --user stop gg-telegram gg-voice 2>/dev/null && \
+	@systemctl --user stop gg-telegram gg-voice gg-telegram-docent 2>/dev/null && \
 		echo "Stopped" || echo "Failed to stop"
 
 restart:
-	@systemctl --user restart gg-telegram gg-voice 2>/dev/null && \
+	@systemctl --user restart gg-telegram gg-voice gg-telegram-docent 2>/dev/null && \
 		echo "Restarted" || echo "Failed to restart"
 
 status:
@@ -108,6 +108,8 @@ status:
 	@systemctl --user status gg-telegram --no-pager 2>/dev/null | head -5 || echo "telegram: not running"
 	@echo ""
 	@systemctl --user status gg-voice --no-pager 2>/dev/null | head -5 || echo "voice: not running"
+	@echo ""
+	@systemctl --user status gg-telegram-docent --no-pager 2>/dev/null | head -5 || echo "docent: not running"
 
 logs-telegram:
 	@journalctl --user -u gg-telegram -f

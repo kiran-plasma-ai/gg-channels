@@ -1,22 +1,15 @@
-# Sandbox configuration example for gg-docent
+# Sandbox configuration for gg-docent
 # Restricts access to only the project directory for safety
-# Place this in ~/.config/systemd/user/gg@gg-docent.service.d/sandbox.conf
+# Allows kimi access to its config in ~/.kimi, ~/.agents, ~/.kimi-code
 #
 # Requirements: bubblewrap (bwrap) must be installed
 #
-# What this sandbox allows:
-# - Read-only access to system directories (/usr, /lib, /bin, etc.)
-# - Read-write access to ~/gg-docent (project directory)
-# - Read-write access to ~/.local (kimi-cli installation)
-# - Read-write access to ~/.kimi (kimi-cli config)
-# - Read-write access to ~/.agents (agent skills/configs)
-# - Network access (for API calls)
-# - /tmp directory
-#
-# What this sandbox blocks:
-# - Access to other projects (gg-manager, gg-voice, etc.)
-# - Access to sensitive home directories
-# - System modifications outside the project
+# Setup:
+#   mkdir -p ~/.config/systemd/user/gg@gg-docent.service.d/
+#   cp systemd/user/gg@.service.d/sandbox-docent.conf.example \
+#     ~/.config/systemd/user/gg@gg-docent.service.d/sandbox.conf
+#   systemctl --user daemon-reload
+#   systemctl --user restart gg@gg-docent
 
 [Service]
 Environment="AGENT_CMD=bwrap \
@@ -33,8 +26,9 @@ Environment="AGENT_CMD=bwrap \
   --bind %h/.local %h/.local \
   --bind %h/.kimi %h/.kimi \
   --bind %h/.agents %h/.agents \
+  --bind %h/.kimi-code %h/.kimi-code \
   --chdir %h/gg-docent \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.local/bin/kimi-cli -S gg-docent --yes"
+  %h/.kimi-code/bin/kimi -C"
