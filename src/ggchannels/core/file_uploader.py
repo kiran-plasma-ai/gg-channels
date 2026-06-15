@@ -11,19 +11,17 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# Extensions we never auto-send (images clutter chats and are usually side effects)
-SKIP_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"})
-
-# Patterns that indicate file creation in agent output
+# Patterns that indicate the agent *created* a file. Optional backticks are
+# allowed around the filename so state descriptions like
+# "Source: `src/images/foo.jpeg`" do not match — only verbs of creation do.
 FILE_CREATION_PATTERNS = [
     # Note: extension is optional to catch files like Makefile, Dockerfile, .gitignore
-    re.compile(r"[Cc]reated\s+([\w/\-\.]+(?:\.[\w]+)?)"),
-    re.compile(r"[Gg]enerated\s+([\w/\-\.]+(?:\.[\w]+)?)"),
-    re.compile(r"[Ww]rote\s+([\w/\-\.]+(?:\.[\w]+)?)"),
-    re.compile(r"[Ss]aved\s+([\w/\-\.]+(?:\.[\w]+)?)"),
-    re.compile(r"[Uu]pload\s+([\w/\-\.]+(?:\.[\w]+)?)"),
+    re.compile(r"[Cc]reated\s+`?([\w/\-\.]+(?:\.[\w]+)?)`?"),
+    re.compile(r"[Gg]enerated\s+`?([\w/\-\.]+(?:\.[\w]+)?)`?"),
+    re.compile(r"[Ww]rote\s+`?([\w/\-\.]+(?:\.[\w]+)?)`?"),
+    re.compile(r"[Ss]aved\s+`?([\w/\-\.]+(?:\.[\w]+)?)`?"),
+    re.compile(r"[Uu]pload\s+`?([\w/\-\.]+(?:\.[\w]+)?)`?"),
     re.compile(r"📎\s*([\w/\-\.]+(?:\.[\w]+)?)"),
-    re.compile(r"`([\w/\-\.]+\.(?:txt|md|json|csv|mp3|mp4|pdf|png|jpg|jpeg|gif|zip))`"),
 ]
 
 
@@ -55,8 +53,6 @@ def detect_created_files(lines: list[str], project_path: Path) -> list[Path]:
                 except ValueError:
                     continue  # Path traversal attempt, skip
                 if file_path.exists() and file_path.is_file() and file_path not in seen:
-                    if file_path.suffix.lower() in SKIP_EXTENSIONS:
-                        continue
                     seen.add(file_path)
                     files.append(file_path)
     return files
