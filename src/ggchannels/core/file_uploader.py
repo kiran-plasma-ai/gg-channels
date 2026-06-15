@@ -11,6 +11,9 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Extensions we never auto-send (images clutter chats and are usually side effects)
+SKIP_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"})
+
 # Patterns that indicate file creation in agent output
 FILE_CREATION_PATTERNS = [
     # Note: extension is optional to catch files like Makefile, Dockerfile, .gitignore
@@ -52,6 +55,8 @@ def detect_created_files(lines: list[str], project_path: Path) -> list[Path]:
                 except ValueError:
                     continue  # Path traversal attempt, skip
                 if file_path.exists() and file_path.is_file() and file_path not in seen:
+                    if file_path.suffix.lower() in SKIP_EXTENSIONS:
+                        continue
                     seen.add(file_path)
                     files.append(file_path)
     return files
