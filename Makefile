@@ -184,8 +184,8 @@ deploy: quality
 	@echo "[5/8] Ensuring gg-channels venv exists..."
 	@$(GATEWAY_SSH) 'test -d "$(GATEWAY_VENV)" || uv venv $(GATEWAY_VENV) --python 3.13'
 	@echo ""
-	@echo "[6/8] Reinstalling gg-channels on gateway..."
-	@$(GATEWAY_SSH) 'cd $(GATEWAY_DIR) && uv sync --reinstall-package gg-core 2>&1 | tail -5'
+	@echo "[6/8] Removing stale root package shadow and reinstalling gg-channels..."
+	@$(GATEWAY_SSH) 'cd $(GATEWAY_DIR) && rm -rf ggchannels && uv sync --reinstall-package gg-core 2>&1 | tail -5 && uv pip install -e . >/dev/null'
 	@echo ""
 	@echo "[7/8] Installing systemd services on gateway..."
 	@$(GATEWAY_SSH) 'mkdir -p ~/.config/systemd/user && cp $(GATEWAY_DIR)/systemd/user/*.service ~/.config/systemd/user/ 2>/dev/null || true && cp -r $(GATEWAY_DIR)/systemd/user/*.service.d ~/.config/systemd/user/ 2>/dev/null || true && systemctl --user daemon-reload'

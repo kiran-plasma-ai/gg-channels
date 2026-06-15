@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
 
+# Stale package shadow from pre-src-layout installs; source of truth is src/ggchannels/
+/ggchannels/
+
 tasks/
 uv.lock
