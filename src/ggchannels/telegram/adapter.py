@@ -822,6 +822,10 @@ _MAX_TYPING_DURATION = 120
 # How often to recapture a dead session to detect recovery automatically
 _DEAD_SESSION_RECHECK_SECONDS = 30
 
+# Minimum continuous idle time before diagnosing a slow/unresponsive agent.
+# This prevents false alarms when the agent briefly reports IDLE between steps.
+_DIAGNOSE_IDLE_TIMEOUT_SECONDS = 60
+
 # Where to persist chat-to-project mappings across restarts
 _STATE_DIR = Path.home() / ".cache" / "gg-channels"
 
@@ -848,6 +852,9 @@ class ChatState:
     last_capture_index: int = 0
     # Waiting state for extended typing indicator
     waiting_since: float | None = None
+    # When the agent first went idle while we were waiting for a response.
+    # Used to avoid false diagnoses from brief IDLE states between steps.
+    waiting_idle_since: float | None = None
     last_typing: float = 0
     # Rate limiting: minimum seconds between messages
     last_message: float = 0
@@ -1396,6 +1403,7 @@ class TelegramAdapter:
                     )
                     chat.session_dead = True
                     chat.waiting_since = None
+                    chat.waiting_idle_since = None
                     chat.typing_start = None
                     chat.typing_timeout_hit = False
                     try:
@@ -1470,6 +1478,7 @@ class TelegramAdapter:
                     f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
                 )
                 chat.waiting_since = None
+                chat.waiting_idle_since = None
                 chat.typing_timeout_hit = True
 
             should_type = chat.waiting_since or agent_working
@@ -1492,21 +1501,17 @@ class TelegramAdapter:
                 chat.typing_start = None
                 chat.typing_timeout_hit = False
 
-            # Error detection only when we sent the message and it's idle after 30s
-            # Use wire-based state for consistency with agent_working flag
+            # Track how long the agent has been continuously idle while we wait.
+            # This prevents false diagnoses from brief IDLE states between steps.
             if chat.waiting_since:
-                elapsed = now - chat.waiting_since
-                if elapsed > 30 and not agent_working:
-                    # Diagnose the specific issue
-                    error_msg = self._diagnose_session_issue(chat.project, full_lines)
-                    logger.warning(f"Chat {chat_id}: {error_msg}")
-                    try:
-                        await self.bot.send_message(chat_id, error_msg)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        logger.error(f"Failed to send warning to {chat_id}: {e}")
-                    chat.waiting_since = None  # Clear to prevent spam
+                if agent_working:
+                    if chat.waiting_idle_since is not None:
+                        _vdebug(
+                            f"Chat {chat_id}: agent resumed working, clearing idle timer"
+                        )
+                        chat.waiting_idle_since = None
+                elif chat.waiting_idle_since is None:
+                    chat.waiting_idle_since = now
 
             # Extract response once and reuse for both file detection and sending.
             # Always try the incremental wire reader first: it is the authoritative
@@ -1563,6 +1568,32 @@ class TelegramAdapter:
                 except Exception:
                     cleaned = []
 
+            # Diagnose slow/unresponsive agents only after we've had a chance to
+            # extract a response from wire/tmux. Require a continuous idle period
+            # to avoid false alarms from brief IDLE states between steps.
+            if (
+                chat.waiting_since
+                and chat.waiting_idle_since
+                and now - chat.waiting_idle_since > _DIAGNOSE_IDLE_TIMEOUT_SECONDS
+            ):
+                has_response = bool(cleaned) or pending_question is not None
+                if has_response:
+                    # Agent already produced output/questions; no need to warn.
+                    _vdebug(f"Chat {chat_id}: response arrived, cancelling diagnosis")
+                else:
+                    error_msg = self._diagnose_session_issue(
+                        chat.project, full_lines, wire_path, has_response
+                    )
+                    logger.info(f"Chat {chat_id}: {error_msg}")
+                    try:
+                        await self.bot.send_message(chat_id, error_msg)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(f"Failed to send warning to {chat_id}: {e}")
+                chat.waiting_since = None
+                chat.waiting_idle_since = None
+
             _vdebug(
                 f"Chat {chat_id}: extraction_source={extraction_source} "
                 f"lines={len(cleaned)} question={pending_question is not None}"
@@ -1617,6 +1648,7 @@ class TelegramAdapter:
                             logger.info(f"Sent text to chat {chat_id}: {text[:100]}")
                             # Clear waiting state when we get a response
                             chat.waiting_since = None
+                            chat.waiting_idle_since = None
                             chat.typing_start = None
                         except asyncio.CancelledError:
                             raise
@@ -1625,13 +1657,19 @@ class TelegramAdapter:
                             chat.errors_seen += 1
                             if not agent_working:
                                 chat.waiting_since = None
+                                chat.waiting_idle_since = None
                                 chat.typing_start = None
                     else:
-                        if not agent_working and chat.waiting_since is not None:
+                        if (
+                            not agent_working
+                            and chat.waiting_since is not None
+                            and chat.waiting_idle_since is None
+                        ):
                             logger.debug(
                                 f"Chat {chat_id}: agent idle, formatted text empty, clearing waiting state"
                             )
                             chat.waiting_since = None
+                            chat.waiting_idle_since = None
                     # Item handled (sent or empty): clear it from the queue
                     chat.outgoing_text = None
 
@@ -1656,6 +1694,7 @@ class TelegramAdapter:
                         )
                         if not agent_working:
                             chat.waiting_since = None
+                            chat.waiting_idle_since = None
                             chat.typing_start = None
                     except asyncio.CancelledError:
                         raise
@@ -1667,10 +1706,13 @@ class TelegramAdapter:
                         chat.outgoing_question = None
 
             # If agent is idle and there's nothing left to send, clear waiting state
-            # so the typing indicator stops instead of being stuck for 30s
+            # so the typing indicator stops instead of being stuck for 30s.
+            # Only do this if we haven't already started the diagnosis timer,
+            # in which case we'd rather notify the user than silently drop it.
             if (
                 not agent_working
                 and chat.waiting_since is not None
+                and chat.waiting_idle_since is None
                 and not chat.outgoing_text
                 and not chat.outgoing_question
             ):
@@ -1678,6 +1720,7 @@ class TelegramAdapter:
                     f"Chat {chat_id}: agent idle, no new output, clearing waiting state"
                 )
                 chat.waiting_since = None
+                chat.waiting_idle_since = None
                 chat.typing_start = None
 
             return
@@ -1751,9 +1794,21 @@ class TelegramAdapter:
             except Exception as e:
                 logger.error(f"Failed to send file {file_path} to {chat_id}: {e}")
 
-    def _diagnose_session_issue(self, project: str, lines: list[str]) -> str:
-        """Diagnose why session is not responding and return specific message."""
-        # Check if session has any output at all
+    def _diagnose_session_issue(
+        self,
+        project: str,
+        lines: list[str],
+        wire_path: Path | None,
+        has_response: bool,
+    ) -> str:
+        """Diagnose why the session has been idle for a long time.
+
+        This is only called after the agent has been continuously idle while we
+        were waiting for a response, so avoid alarmist language. The message
+        reaching the agent is handled by send_to_tmux success/failure in the
+        handlers; here we just explain the observed idle state.
+        """
+        # Session has no output at all
         if not lines or all(not line.strip() for line in lines):
             return (
                 "⚠️ Session appears empty - the tmux session may have crashed or stopped.\n\n"
@@ -1778,26 +1833,32 @@ class TelegramAdapter:
                 f"systemctl --user restart gg@{project}"
             )
 
-        # Check if we see the input marker (✨) - message did arrive
-        has_input_marker = any("✨" in line for line in lines[-50:])
-
-        if has_input_marker:
-            # Message arrived but agent not working
+        # If we already extracted a response or question from wire/tmux, the
+        # agent is not actually stuck; we should not have been called, but be
+        # defensive and return a benign message.
+        if has_response:
             return (
-                "⚠️ Message was delivered but the AI agent is not responding.\n\n"
-                "The agent may be:\n"
-                "• Still loading/warming up (wait longer)\n"
-                "• Stuck at a prompt (check with: tmux attach -t "
-                f"{project})\n"
-                "• Disconnected from the API"
+                "⏳ The agent is still working on your request.\n\n"
+                "A response should arrive shortly."
             )
-        else:
-            # No input marker seen - message didn't arrive
+
+        # For wire-based sessions, prefer wire evidence over tmux input marker.
+        message_likely_delivered = bool(wire_path and wire_path.exists()) or any(
+            "✨" in line for line in lines[-50:]
+        )
+
+        if message_likely_delivered:
             return (
-                "⚠️ Message may not have reached the AI agent.\n\n"
-                "Try sending your message again, or check:\n"
+                "⏳ The agent received your message but is taking longer than expected.\n\n"
+                "It may still be working, or it may be stuck. Check:\n"
                 f"tmux attach -t {project}"
             )
+
+        return (
+            "⏳ Still waiting for the agent to respond.\n\n"
+            "If nothing happens, check the session:\n"
+            f"tmux attach -t {project}"
+        )
 
     # ------------------------------------------------------------------
     # Handlers
@@ -2053,6 +2114,7 @@ class TelegramAdapter:
 
         # Update chat state so the poll loop shows a typing indicator while waiting
         chat.waiting_since = time.time()
+        chat.waiting_idle_since = None
         chat.typing_start = None
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
@@ -2610,6 +2672,7 @@ class TelegramAdapter:
                 _vdebug(f"Sent to tmux: {text[:50]}")
                 # Set waiting state for extended typing indicator
                 chat.waiting_since = time.time()
+                chat.waiting_idle_since = None
                 chat.last_typing = time.time()
                 chat.typing_start = time.time()
                 chat.typing_timeout_hit = False
@@ -2626,6 +2689,7 @@ class TelegramAdapter:
                     )
                     if success:
                         chat.waiting_since = time.time()
+                        chat.waiting_idle_since = None
                         chat.last_typing = time.time()
                         chat.typing_start = time.time()
                         chat.typing_timeout_hit = False

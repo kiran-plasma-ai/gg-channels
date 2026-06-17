@@ -1050,3 +1050,128 @@ class TestDeadSessionHandling:
             await adapter._handle_switch(update, context)
 
         assert chat.session_dead is False
+
+
+class TestDiagnosisRefinement:
+    """Test that idle-session diagnosis is conservative and not alarmist."""
+
+    @pytest.mark.asyncio
+    async def test_no_diagnosis_before_continuous_idle_timeout(self, adapter_fixture):
+        """No warning is sent if the agent has not been idle long enough."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 90
+        chat.waiting_idle_since = time.time() - 10  # not yet 60s
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=["line"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_not_called()
+        assert chat.waiting_since is not None
+
+    @pytest.mark.asyncio
+    async def test_no_diagnosis_if_agent_resumes_working(self, adapter_fixture):
+        """Idle timer resets when agent resumes working."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 90
+        chat.waiting_idle_since = time.time() - 90  # idle for a long time
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=["line"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.WORKING,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_not_called()
+        assert chat.waiting_idle_since is None
+
+    @pytest.mark.asyncio
+    async def test_diagnosis_uses_softer_message(self, adapter_fixture):
+        """After continuous idle timeout, a non-alarmist message is sent."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 120
+        chat.waiting_idle_since = time.time() - 70
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=["✨ hello", "agent output"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_called_once()
+        args, kwargs = adapter.bot.send_message.call_args
+        text = kwargs.get("text") or args[1]
+        assert "may not have reached" not in text.lower()
+        assert "taking longer than expected" in text.lower()
+        assert chat.waiting_since is None
+
+    @pytest.mark.asyncio
+    async def test_diagnosis_not_sent_when_response_arrives(self, adapter_fixture):
+        """A pending response clears waiting state before diagnosis."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 120
+        chat.waiting_idle_since = time.time() - 70
+
+        wire_path = tmp_path / "wire.jsonl"
+        wire_path.write_text(
+            '{"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Done"}]}}\n'
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire_path,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=["line"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        # Response should be sent, diagnosis should not.
+        assert adapter.bot.send_message.call_count == 1
+        args, kwargs = adapter.bot.send_message.call_args
+        text = kwargs.get("text") or args[1]
+        assert "taking longer" not in text.lower()
+        assert chat.waiting_since is None
