@@ -36,6 +36,7 @@ INSTALL_DIR := $(HOME)/gg-channels
 SYSTEMD_DIR := $(HOME)/.config/systemd/user
 
 # Gateway settings
+# Use the local SSH config alias so the correct user/key/hostname are picked up.
 GATEWAY_HOST := gateway
 GATEWAY_DIR := $(GATEWAY_HOME)/gg-channels
 GATEWAY_CORE := $(GATEWAY_HOME)/gg-core
@@ -43,13 +44,10 @@ GATEWAY_CORE_VENV := $(GATEWAY_HOME)/gg-core/.venv
 GATEWAY_CORE_PYTHON := $(GATEWAY_CORE_VENV)/bin/python3
 GATEWAY_VENV := $(GATEWAY_HOME)/gg-channels/.venv
 GATEWAY_PYTHON := $(GATEWAY_VENV)/bin/python3
-GATEWAY_SSH := ssh -i $(shell echo $$HOME)/.ssh/node $(GATEWAY_HOST)
+GATEWAY_SSH := ssh $(GATEWAY_HOST)
 
-# Files to sync (everything except build artifacts and secrets)
-SYNC_EXCLUDES := --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' --exclude='*.log' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' --exclude='dist'
-SYNC_SRC := ./src/ ./systemd/ ./scripts/ ./pyproject.toml ./uv.lock ./README.md ./AGENTS.md ./REGISTRY.md ./CONTINUATION.md
-SYNC_TESTS := ./tests/
-SYNC_CONFIG := ./config/
+# Files to sync (everything except build artifacts, secrets and local config)
+SYNC_EXCLUDES := --exclude='.venv' --exclude='__pycache__' --exclude='*.pyc' --exclude='.git' --exclude='*.log' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' --exclude='dist' --exclude='tasks' --exclude='config/.env'
 
 all: install
 
@@ -167,15 +165,7 @@ deploy: quality
 	@$(GATEWAY_SSH) '$(GATEWAY_CORE_PYTHON) -c "import gg_core; print(\"  gg-core:\", gg_core.__version__)"'
 	@echo ""
 	@echo "[3/8] Syncing source to gateway..."
-	@rsync -avz --delete $(SYNC_EXCLUDES) \
-		$(SYNC_SRC) \
-		$(GATEWAY_HOST):$(GATEWAY_DIR)/
-	@rsync -avz --delete $(SYNC_EXCLUDES) \
-		$(SYNC_TESTS) \
-		$(GATEWAY_HOST):$(GATEWAY_DIR)/
-	@rsync -avz --delete $(SYNC_EXCLUDES) \
-		$(SYNC_CONFIG) \
-		$(GATEWAY_HOST):$(GATEWAY_DIR)/
+	@rsync -avz --delete $(SYNC_EXCLUDES) ./ $(GATEWAY_HOST):$(GATEWAY_DIR)/
 	@echo ""
 	@echo "[4/8] Cleaning pycache on gateway..."
 	@$(GATEWAY_SSH) 'find $(GATEWAY_DIR) -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true'
