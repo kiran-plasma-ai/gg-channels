@@ -850,6 +850,9 @@ class ChatState:
     )
     # When typing indicator was first shown for current session (used for timeout)
     typing_start: float | None = None
+    # Set to True when typing indicator hits the max duration; prevents it from
+    # restarting immediately while agent_working remains stuck True.
+    typing_timeout_hit: bool = field(default=False)
     # Outgoing message queue: holds wire-extracted items until rate limit allows
     # sending. Prevents dropping text/questions when they arrive during a rate-
     # limited window.
@@ -1390,14 +1393,17 @@ class TelegramAdapter:
                     f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
                 )
                 chat.waiting_since = None
-                chat.typing_start = None
+                chat.typing_timeout_hit = True
 
             should_type = chat.waiting_since or agent_working
             if should_type and now - chat.last_typing > 4:
                 if chat.typing_start is None:
                     chat.typing_start = now
                 # Suppress typing if we've been at it too long (prevents stuck indicator)
-                if now - chat.typing_start <= _MAX_TYPING_DURATION:
+                if (
+                    not chat.typing_timeout_hit
+                    and now - chat.typing_start <= _MAX_TYPING_DURATION
+                ):
                     try:
                         await self.bot.send_chat_action(chat_id, "typing")
                         chat.last_typing = now
@@ -1407,6 +1413,7 @@ class TelegramAdapter:
                         pass  # Ignore typing errors
             elif not should_type:
                 chat.typing_start = None
+                chat.typing_timeout_hit = False
 
             # Error detection only when we sent the message and it's idle after 30s
             # Use wire-based state for consistency with agent_working flag
@@ -1492,8 +1499,10 @@ class TelegramAdapter:
             # the latest ensures we do not send stale wire snapshots.
             if cleaned:
                 chat.outgoing_text = cleaned
+                chat.typing_timeout_hit = False
             if pending_question:
                 chat.outgoing_question = pending_question
+                chat.typing_timeout_hit = False
 
             # Check for files created by the agent. Use full tmux output for
             # detection since file paths may be in raw output not captured by
@@ -2520,6 +2529,7 @@ class TelegramAdapter:
                 chat.waiting_since = time.time()
                 chat.last_typing = time.time()
                 chat.typing_start = time.time()
+                chat.typing_timeout_hit = False
                 self._save_chats()
             else:
                 logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
@@ -2533,6 +2543,7 @@ class TelegramAdapter:
                         chat.waiting_since = time.time()
                         chat.last_typing = time.time()
                         chat.typing_start = time.time()
+                        chat.typing_timeout_hit = False
                         self._save_chats()
                         await update.message.reply_text(
                             f"✅ Started `{project}` and sent your message."
