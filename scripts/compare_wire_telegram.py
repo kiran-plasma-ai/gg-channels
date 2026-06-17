@@ -45,12 +45,14 @@ def _find_sent_log_files() -> list[Path]:
     )
 
 
-def _load_sent_messages(project: str, log_files: list[Path], limit: int = 10) -> list[dict]:
+def _load_sent_messages(
+    project: str, log_files: list[Path], limit: int = 10
+) -> list[dict]:
     """Load recent sent messages for a project from all token-scoped logs."""
     messages: list[dict] = []
     for log_file in log_files:
         try:
-            with open(log_file, "r", encoding="utf-8") as f:
+            with open(log_file, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:

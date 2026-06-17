@@ -93,6 +93,7 @@ def _configure_logging() -> None:
 # Wire tail reader — incremental wire.jsonl reader for kimi-code sessions
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class WireQuestion:
     """A user question extracted from the wire, ready to send to Telegram."""
@@ -233,7 +234,9 @@ class WireTailReader:
                 button_text = (desc if desc else label)[:64]
                 # Callback data: q:<short_id>:<question_index>:<option_index>
                 callback_data = f"q:{short_id}:{qidx}:{idx}"
-                row.append(InlineKeyboardButton(button_text, callback_data=callback_data))
+                row.append(
+                    InlineKeyboardButton(button_text, callback_data=callback_data)
+                )
                 # Display the option label/description in the message body too
                 if desc:
                     parts.append(f"• {label} — {desc}")
@@ -246,7 +249,11 @@ class WireTailReader:
             return None
 
         reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
-        return WireQuestion(text="\n".join(parts), reply_markup=reply_markup, question_uuid=question_uuid)
+        return WireQuestion(
+            text="\n".join(parts),
+            reply_markup=reply_markup,
+            question_uuid=question_uuid,
+        )
 
     def _extract_text_from_events(
         self, events: list[dict]
@@ -361,9 +368,7 @@ class WireTailReader:
             last_user_idx = 0
 
         start_idx = last_user_idx if last_user_idx >= 0 else 0
-        finalized, live = self._extract_text_from_events(
-            self._events[start_idx:]
-        )
+        finalized, live = self._extract_text_from_events(self._events[start_idx:])
 
         # Prefer finalized messages over live chunks; questions are returned
         # alongside live chunks so the user sees prompts even when idle.
@@ -435,6 +440,7 @@ def _get_wire_reader(wire_path: Path) -> WireTailReader:
 # ---------------------------------------------------------------------------
 # Wire tail state reader — incremental state detection for kimi-code sessions
 # ---------------------------------------------------------------------------
+
 
 class WireTailStateReader:
     """Incremental state detector for kimi-code wire.jsonl files.
@@ -567,6 +573,7 @@ def _detect_wire_state(project: str) -> AgentState:
 # ---------------------------------------------------------------------------
 # Wire path helpers
 # ---------------------------------------------------------------------------
+
 
 def _find_kimi_wire_path_uncached(project: str) -> Path | None:
     """Find the active kimi-code wire.jsonl for a project.
@@ -812,6 +819,9 @@ _MAX_FILES_SENT = 100
 # Max duration to show typing indicator (safety timeout to prevent stuck typing)
 _MAX_TYPING_DURATION = 120
 
+# How often to recapture a dead session to detect recovery automatically
+_DEAD_SESSION_RECHECK_SECONDS = 30
+
 # Where to persist chat-to-project mappings across restarts
 _STATE_DIR = Path.home() / ".cache" / "gg-channels"
 
@@ -856,6 +866,8 @@ class ChatState:
     # True when the monitored tmux session is not running. Polls are skipped and
     # typing is suppressed until the user /switch-es to a running project.
     session_dead: bool = field(default=False)
+    # Last time we attempted recapture while session_dead (transient).
+    last_dead_check: float | None = field(default=None)
     # Outgoing message queue: holds wire-extracted items until rate limit allows
     # sending. Prevents dropping text/questions when they arrive during a rate-
     # limited window.
@@ -1348,11 +1360,30 @@ class TelegramAdapter:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    logger.warning(f"Chat {chat_id}: failed to seed dedup after restore: {e}")
+                    logger.warning(
+                        f"Chat {chat_id}: failed to seed dedup after restore: {e}"
+                    )
+
+            # Skip expensive tmux calls while we already know the session is dead.
+            # Recheck only periodically so the bot can auto-recover if the session
+            # comes back without requiring a manual /switch.
+            now = time.time()
+            if chat.session_dead:
+                if (
+                    chat.last_dead_check
+                    and now - chat.last_dead_check < _DEAD_SESSION_RECHECK_SECONDS
+                ):
+                    _vdebug(
+                        f"Chat {chat_id}: session {chat.project} still dead, skipping poll"
+                    )
+                    return
+                chat.last_dead_check = now
 
             # Run synchronous tmux/libtmux calls in executor to avoid blocking
             # the event loop for other chats. None means the session is gone.
-            full_lines = await loop.run_in_executor(None, capture_tmux, chat.project, 1000)
+            full_lines = await loop.run_in_executor(
+                None, capture_tmux, chat.project, 1000
+            )
 
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing
@@ -1392,6 +1423,7 @@ class TelegramAdapter:
                     f"Chat {chat_id}: session {chat.project} is back, resuming polling"
                 )
                 chat.session_dead = False
+                chat.last_dead_check = None
 
             # Detect agent state for typing indicator and error handling.
             # Use our incremental wire tail reader for state detection. This avoids
@@ -1411,15 +1443,15 @@ class TelegramAdapter:
                 raise
             except Exception:
                 # Fallback to tmux-based detection if wire read fails
-                agent_working = detect_state_from_lines(full_lines) == AgentState.WORKING
+                agent_working = (
+                    detect_state_from_lines(full_lines) == AgentState.WORKING
+                )
                 state_source = "tmux"
 
             _vdebug(
                 f"Chat {chat_id}: state={('WORKING' if agent_working else 'IDLE')} "
                 f"source={state_source}"
             )
-
-            now = time.time()
 
             # Override: if the last line shows the agent is actually idle,
             # don't trust stale spinner/tool-call detection in the window above
@@ -1514,8 +1546,10 @@ class TelegramAdapter:
             # - we have a pending message from the user,
             # - no wire file exists for this session,
             # - and the extracted tmux text looks meaningful (not just a prompt line).
-            if not cleaned and chat.waiting_since is not None and (
-                wire_path is None or not wire_path.exists()
+            if (
+                not cleaned
+                and chat.waiting_since is not None
+                and (wire_path is None or not wire_path.exists())
             ):
                 try:
                     cleaned = await loop.run_in_executor(
@@ -1881,6 +1915,7 @@ class TelegramAdapter:
             await self.set_chat_project(chat_id, project)
             chat = self.get_chat(chat_id)
             chat.session_dead = False
+            chat.last_dead_check = None
 
             if started:
                 await update.message.reply_text(
@@ -1937,7 +1972,9 @@ class TelegramAdapter:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                logger.error(f"Failed to send pending question/working notice for {project}: {e}")
+                logger.error(
+                    f"Failed to send pending question/working notice for {project}: {e}"
+                )
 
     async def _handle_callback_query(
         self, update: Update, context: CallbackContext
@@ -2578,7 +2615,9 @@ class TelegramAdapter:
                 chat.typing_timeout_hit = False
                 self._save_chats()
             else:
-                logger.warning(f"send_to_tmux failed for {chat_id}, attempting auto-start")
+                logger.warning(
+                    f"send_to_tmux failed for {chat_id}, attempting auto-start"
+                )
                 # Try to start the session and retry
                 started, error = await self._ensure_session(project)
                 if started and not error:

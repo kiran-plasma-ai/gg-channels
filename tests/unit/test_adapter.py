@@ -28,9 +28,7 @@ def adapter_fixture(tmp_path):
         patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
         patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
         patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
-        patch(
-            "ggchannels.telegram.adapter._check_single_instance", return_value=True
-        ),
+        patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
         patch("ggchannels.telegram.adapter.start_session", return_value=None),
         patch(
             "ggchannels.telegram.adapter.detect_state",
@@ -933,12 +931,15 @@ class TestDeadSessionHandling:
         adapter, tmp_path = adapter_fixture
         chat = adapter.get_chat(123)
 
-        with patch(
-            "ggchannels.telegram.adapter._find_kimi_wire_path",
-            return_value=None,
-        ), patch(
-            "ggchannels.telegram.adapter.capture_tmux",
-            return_value=None,
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=None,
+            ),
         ):
             await adapter._poll_chat(123)
 
@@ -948,21 +949,26 @@ class TestDeadSessionHandling:
 
     @pytest.mark.asyncio
     async def test_does_not_notify_again_while_still_dead(self, adapter_fixture):
-        """After the initial notification, dead polls are silent."""
+        """After the initial notification, dead polls are silent and skip capture."""
         adapter, tmp_path = adapter_fixture
         chat = adapter.get_chat(123)
         chat.session_dead = True
+        chat.last_dead_check = time.time()
 
-        with patch(
-            "ggchannels.telegram.adapter._find_kimi_wire_path",
-            return_value=None,
-        ), patch(
-            "ggchannels.telegram.adapter.capture_tmux",
-            return_value=None,
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=None,
+            ) as mock_capture,
         ):
             await adapter._poll_chat(123)
 
         assert chat.session_dead is True
+        mock_capture.assert_not_called()
         adapter.bot.send_message.assert_not_called()
 
     @pytest.mark.asyncio
@@ -971,20 +977,50 @@ class TestDeadSessionHandling:
         adapter, tmp_path = adapter_fixture
         chat = adapter.get_chat(123)
         chat.session_dead = True
+        chat.last_dead_check = time.time() - 1000  # force recheck
 
-        with patch(
-            "ggchannels.telegram.adapter._find_kimi_wire_path",
-            return_value=None,
-        ), patch(
-            "ggchannels.telegram.adapter.capture_tmux",
-            return_value=["new output"],
-        ), patch(
-            "ggchannels.telegram.adapter.detect_state_from_lines",
-            return_value=AgentState.IDLE,
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=["new output"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.detect_state_from_lines",
+                return_value=AgentState.IDLE,
+            ),
         ):
             await adapter._poll_chat(123)
 
         assert chat.session_dead is False
+        assert chat.last_dead_check is None
+
+    @pytest.mark.asyncio
+    async def test_dead_session_rechecked_periodically(self, adapter_fixture):
+        """Dead sessions are recaptured only every DEAD_SESSION_RECHECK_SECONDS."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.session_dead = True
+        chat.last_dead_check = time.time() - 1000
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=None,
+            ) as mock_capture,
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.session_dead is True
+        mock_capture.assert_called_once()
+        assert chat.last_dead_check is not None
 
     @pytest.mark.asyncio
     async def test_switch_resets_session_dead(self, adapter_fixture):
@@ -1000,13 +1036,16 @@ class TestDeadSessionHandling:
         context.args = ["websites"]
         context.bot.send_chat_action = AsyncMock()
 
-        with patch.object(
-            adapter,
-            "_ensure_session",
-            return_value=(True, None),
-        ), patch(
-            "ggchannels.telegram.adapter.validate_project",
-            return_value=None,
+        with (
+            patch.object(
+                adapter,
+                "_ensure_session",
+                return_value=(True, None),
+            ),
+            patch(
+                "ggchannels.telegram.adapter.validate_project",
+                return_value=None,
+            ),
         ):
             await adapter._handle_switch(update, context)
 

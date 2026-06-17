@@ -11,6 +11,7 @@ from pathlib import Path
 
 import libtmux
 from gg_core.core import Deduplicator, get_dedup
+from libtmux.exc import ObjectDoesNotExist
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +97,11 @@ def capture_tmux(project: str, lines: int = 100) -> list[str] | None:
         )
         return all_lines[-lines:] if len(all_lines) > lines else all_lines
 
+    except ObjectDoesNotExist:
+        logger.debug(f"tmux session/pane disappeared for {project}")
+        return None
     except Exception as e:
-        logger.warning(
-            f"tmux capture error for {project}: {type(e).__name__}: {e}"
-        )
+        logger.warning(f"tmux capture error for {project}: {type(e).__name__}: {e}")
         return None
 
 

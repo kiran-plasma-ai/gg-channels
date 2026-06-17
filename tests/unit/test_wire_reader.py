@@ -37,8 +37,20 @@ class TestWireTailReader:
     def test_reads_assistant_text(self) -> None:
         """Should extract assistant text from finalized message."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi there!"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hi there!"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -48,8 +60,20 @@ class TestWireTailReader:
     def test_second_read_returns_empty_if_no_new_content(self) -> None:
         """Second read without new data should return empty."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi there!"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hi there!"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -59,8 +83,20 @@ class TestWireTailReader:
     def test_reads_new_appended_content(self) -> None:
         """Should read newly appended content on second read."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "First"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "First"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -68,18 +104,64 @@ class TestWireTailReader:
 
         # Append new turn
         with open(path, "a") as f:
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "again"}]}}) + "\n")
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Second"}]}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "again"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Second"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
 
         assert reader.read() == ["Second"]
 
     def test_prefers_finalized_over_live_parts(self) -> None:
         """Should prefer finalized assistant messages over live generation chunks."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Li"}}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "ve"}}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Finalized"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "Li"},
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "ve"},
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Finalized"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -89,9 +171,27 @@ class TestWireTailReader:
     def test_falls_back_to_live_parts_when_no_finalized(self) -> None:
         """Should fall back to live parts when no finalized message exists."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Live"}}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": " text"}}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "Live"},
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": " text"},
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -101,8 +201,20 @@ class TestWireTailReader:
     def test_deduplicates_same_content(self) -> None:
         """Should return empty if content hash hasn't changed."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Same"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Same"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -113,8 +225,20 @@ class TestWireTailReader:
     def test_detects_file_truncation(self) -> None:
         """Should detect when file is truncated and reset."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Original"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Original"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -122,8 +246,30 @@ class TestWireTailReader:
 
         # Truncate file and write new content
         with open(path, "w") as f:
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "new"}]}}) + "\n")
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Truncated"}]}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "new"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Truncated"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
 
         result = reader.read()
         assert result == ["Truncated"]
@@ -132,9 +278,13 @@ class TestWireTailReader:
         """Should skip malformed JSON lines gracefully."""
         fd, path_str = tempfile.mkstemp(suffix=".jsonl")
         with open(fd, "w") as f:
-            f.write('{"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}}\n')
+            f.write(
+                '{"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}}\n'
+            )
             f.write("not json\n")
-            f.write('{"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Good"}]}}\n')
+            f.write(
+                '{"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Good"}]}}\n'
+            )
         path = Path(path_str)
         reader = WireTailReader(path)
         result = reader.read()
@@ -143,7 +293,13 @@ class TestWireTailReader:
     def test_position_tracks_end_of_file(self) -> None:
         """Position should track end of file after reading."""
         events = [
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hi"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -153,10 +309,34 @@ class TestWireTailReader:
     def test_only_returns_after_last_user_message(self) -> None:
         """Should only return assistant text after the last user message."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old"}]}},
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "first"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Old"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "second"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "New"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -166,7 +346,13 @@ class TestWireTailReader:
     def test_no_user_message_returns_all_visible(self) -> None:
         """If no user message exists, should return all assistant text."""
         events = [
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "No user"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "No user"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -176,8 +362,17 @@ class TestWireTailReader:
     def test_empty_assistant_content_returns_empty(self) -> None:
         """Should return empty if assistant content is empty."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": []}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {"role": "assistant", "content": []},
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -186,11 +381,23 @@ class TestWireTailReader:
     def test_multiple_finalized_text_parts(self) -> None:
         """Should collect all text parts from assistant content."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [
-                {"type": "text", "text": "Part one. "},
-                {"type": "text", "text": "Part two."},
-            ]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Part one. "},
+                        {"type": "text", "text": "Part two."},
+                    ],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -200,8 +407,20 @@ class TestWireTailReader:
     def test_content_hash_changes_with_new_text(self) -> None:
         """Content hash should change when new text is appended."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "First"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "First"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -210,17 +429,47 @@ class TestWireTailReader:
 
         # Append new response
         with open(path, "a") as f:
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "again"}]}}) + "\n")
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Second"}]}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "again"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Second"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
 
         reader.read()
         assert reader._last_returned_hash != old_hash
 
     def test_file_disappeared_returns_empty(self) -> None:
         """If file is deleted, should return empty and handle gracefully."""
-        path = self._make_wire_file([
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}},
-        ])
+        path = self._make_wire_file(
+            [
+                {
+                    "type": "context.append_message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Hi"}],
+                    },
+                },
+            ]
+        )
         reader = WireTailReader(path)
         reader.read()
         path.unlink()
@@ -229,7 +478,13 @@ class TestWireTailReader:
     def test_get_wire_reader_caches_instance(self) -> None:
         """_get_wire_reader should return the same instance for same path."""
         events = [
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hi"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader1 = _get_wire_reader(path)
@@ -239,8 +494,20 @@ class TestWireTailReader:
     def test_extract_kimi_wire_text_integration(self) -> None:
         """_extract_kimi_wire_text should work through the cache."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Integration test"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Integration test"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         result = _extract_kimi_wire_text(path)
@@ -251,10 +518,34 @@ class TestWireTailReader:
     def test_prunes_old_events_after_extraction(self) -> None:
         """Should prune events before last user message to prevent memory leak."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old response"}]}},
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New response"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "first"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Old response"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "second"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "New response"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -271,8 +562,20 @@ class TestWireTailReader:
     def test_pruning_preserves_correct_extraction(self) -> None:
         """After pruning, subsequent reads should still work correctly."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "first"}]}},
-            {"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Old"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "first"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Old"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -281,8 +584,30 @@ class TestWireTailReader:
 
         # Append a new turn
         with open(path, "a") as f:
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}}) + "\n")
-            f.write(json.dumps({"type": "context.append_message", "message": {"role": "assistant", "content": [{"type": "text", "text": "New"}]}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "second"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "New"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
 
         result = reader.read()
         assert result == ["New"]
@@ -290,11 +615,40 @@ class TestWireTailReader:
     def test_ignores_system_reminder_pseudo_user_messages(self) -> None:
         """System-reminder pseudo-messages should not reset response window."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "real user question"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Real answer"}}},
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nThe TodoList tool has not been updated"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "real user question"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "Real answer"},
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nThe TodoList tool has not been updated",
+                        }
+                    ],
+                },
+            },
             {"type": "context.append_loop_event", "event": {"type": "step.begin"}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "think", "text": "thinking"}}},
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "think", "text": "thinking"},
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -305,9 +659,29 @@ class TestWireTailReader:
     def test_system_reminder_followed_by_real_response(self) -> None:
         """If agent produces text after a system reminder, still extract it."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "real user question"}]}},
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nsomething"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "content.part", "part": {"type": "text", "text": "Answer after reminder"}}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "real user question"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "<system-reminder>\nsomething"}
+                    ],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "Answer after reminder"},
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -329,7 +703,13 @@ class TestWireTailStateReader:
     def test_idle_when_no_steps(self) -> None:
         """Should return False when there are no open steps."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailStateReader(path)
@@ -338,8 +718,17 @@ class TestWireTailStateReader:
     def test_working_with_open_step(self) -> None:
         """Should return True when a step.begin has no matching step.end."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.begin", "uuid": "step-1"},
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailStateReader(path)
@@ -348,9 +737,21 @@ class TestWireTailStateReader:
     def test_idle_after_step_end(self) -> None:
         """Should return False after step.end closes the step."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
-            {"type": "context.append_loop_event", "event": {"type": "step.end", "uuid": "step-1"}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.begin", "uuid": "step-1"},
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.end", "uuid": "step-1"},
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailStateReader(path)
@@ -359,7 +760,13 @@ class TestWireTailStateReader:
     def test_incremental_state_detection(self) -> None:
         """Should detect state changes from appended events."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailStateReader(path)
@@ -367,22 +774,47 @@ class TestWireTailStateReader:
 
         # Append a step begin
         with open(path, "a") as f:
-            f.write(json.dumps({"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_loop_event",
+                        "event": {"type": "step.begin", "uuid": "step-1"},
+                    }
+                )
+                + "\n"
+            )
 
         assert reader.is_working() is True
 
         # Append step end
         with open(path, "a") as f:
-            f.write(json.dumps({"type": "context.append_loop_event", "event": {"type": "step.end", "uuid": "step-1"}}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_loop_event",
+                        "event": {"type": "step.end", "uuid": "step-1"},
+                    }
+                )
+                + "\n"
+            )
 
         assert reader.is_working() is False
 
     def test_multiple_open_steps(self) -> None:
         """Should return True if any step is still open."""
         events = [
-            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
-            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-2"}},
-            {"type": "context.append_loop_event", "event": {"type": "step.end", "uuid": "step-1"}},
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.begin", "uuid": "step-1"},
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.begin", "uuid": "step-2"},
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.end", "uuid": "step-1"},
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailStateReader(path)
@@ -391,7 +823,10 @@ class TestWireTailStateReader:
     def test_truncation_resets_state(self) -> None:
         """Should reset and re-detect state when file is truncated."""
         events = [
-            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.begin", "uuid": "step-1"},
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailStateReader(path)
@@ -408,7 +843,15 @@ class TestWireTailStateReader:
         fd, path_str = tempfile.mkstemp(suffix=".jsonl")
         with open(fd, "w") as f:
             for i in range(150):
-                f.write(json.dumps({"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": f"step-{i}"}}) + "\n")
+                f.write(
+                    json.dumps(
+                        {
+                            "type": "context.append_loop_event",
+                            "event": {"type": "step.begin", "uuid": f"step-{i}"},
+                        }
+                    )
+                    + "\n"
+                )
         path = Path(path_str)
         reader = WireTailStateReader(path)
         reader.is_working()
@@ -417,7 +860,13 @@ class TestWireTailStateReader:
     def test_detect_wire_state_returns_idle(self) -> None:
         """_detect_wire_state should return IDLE for a project with no open steps."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
         ]
         path = self._make_wire_file(events)
 
@@ -426,6 +875,7 @@ class TestWireTailStateReader:
         try:
             ggchannels.telegram.adapter._find_kimi_wire_path = lambda project: path
             from ggchannels.core import AgentState
+
             assert _detect_wire_state("test-project") == AgentState.IDLE
         finally:
             ggchannels.telegram.adapter._find_kimi_wire_path = original_find
@@ -433,7 +883,10 @@ class TestWireTailStateReader:
     def test_detect_wire_state_returns_working(self) -> None:
         """_detect_wire_state should return WORKING for a project with open step."""
         events = [
-            {"type": "context.append_loop_event", "event": {"type": "step.begin", "uuid": "step-1"}},
+            {
+                "type": "context.append_loop_event",
+                "event": {"type": "step.begin", "uuid": "step-1"},
+            },
         ]
         path = self._make_wire_file(events)
 
@@ -441,6 +894,7 @@ class TestWireTailStateReader:
         try:
             ggchannels.telegram.adapter._find_kimi_wire_path = lambda project: path
             from ggchannels.core import AgentState
+
             assert _detect_wire_state("test-project") == AgentState.WORKING
         finally:
             ggchannels.telegram.adapter._find_kimi_wire_path = original_find
@@ -448,22 +902,36 @@ class TestWireTailStateReader:
     def test_extracts_ask_user_question(self) -> None:
         """Should extract AskUserQuestion tool calls as formatted text with keyboard."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {
-                    "questions": [{
-                        "header": "Next step",
-                        "question": "What should I improve?",
-                        "options": [
-                            {"label": "SEO", "description": "Structured data"},
-                            {"label": "Mobile", "description": "Responsive layout"},
-                        ],
-                    }]
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
                 },
-            }},
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {
+                                "header": "Next step",
+                                "question": "What should I improve?",
+                                "options": [
+                                    {"label": "SEO", "description": "Structured data"},
+                                    {
+                                        "label": "Mobile",
+                                        "description": "Responsive layout",
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -479,15 +947,26 @@ class TestWireTailStateReader:
     def test_question_not_returned_twice(self) -> None:
         """AskUserQuestion should be returned only once."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {
-                    "questions": [{"question": "What next?", "options": [{"label": "Yes"}]}]
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
                 },
-            }},
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {"question": "What next?", "options": [{"label": "Yes"}]}
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -499,25 +978,42 @@ class TestWireTailStateReader:
     def test_read_pending_question(self) -> None:
         """read_pending_question returns latest unanswered question."""
         events = [
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-old",
-                "toolCallId": "q-old",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "Old?", "options": [{"label": "Old"}]}]},
-            }},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.result",
-                "toolCallId": "q-old",
-                "result": {"output": "yes"},
-            }},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-new",
-                "toolCallId": "q-new",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "New?", "options": [{"label": "New"}]}]},
-            }},
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-old",
+                    "toolCallId": "q-old",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {"question": "Old?", "options": [{"label": "Old"}]}
+                        ]
+                    },
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.result",
+                    "toolCallId": "q-old",
+                    "result": {"output": "yes"},
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-new",
+                    "toolCallId": "q-new",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {"question": "New?", "options": [{"label": "New"}]}
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -529,34 +1025,52 @@ class TestWireTailStateReader:
     def test_read_pending_question_none_when_answered(self) -> None:
         """read_pending_question returns None when latest question is answered."""
         events = [
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "toolCallId": "q-1",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "What?", "options": [{"label": "Yes"}]}]},
-            }},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.result",
-                "toolCallId": "q-1",
-                "result": {"output": "ok"},
-            }},
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "toolCallId": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {"question": "What?", "options": [{"label": "Yes"}]}
+                        ]
+                    },
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.result",
+                    "toolCallId": "q-1",
+                    "result": {"output": "ok"},
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
         assert reader.read_pending_question() is None
 
-
     def test_optionless_question_returns_plain_text(self) -> None:
         """An AskUserQuestion with no options should still be sent as text."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "What next?", "options": []}]},
-            }},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {"questions": [{"question": "What next?", "options": []}]},
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -568,13 +1082,29 @@ class TestWireTailStateReader:
     def test_long_button_text_truncated(self) -> None:
         """Button text longer than 64 characters should be truncated."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "Pick?", "options": [{"label": "A", "description": "x" * 100}]}]},
-            }},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {
+                                "question": "Pick?",
+                                "options": [{"label": "A", "description": "x" * 100}],
+                            }
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -586,16 +1116,30 @@ class TestWireTailStateReader:
     def test_multi_question_callback_data(self) -> None:
         """Callback data should encode both question and option indices."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {"questions": [
-                    {"question": "Q0?", "options": [{"label": "A0"}]},
-                    {"question": "Q1?", "options": [{"label": "A1"}, {"label": "A2"}]},
-                ]},
-            }},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {"question": "Q0?", "options": [{"label": "A0"}]},
+                            {
+                                "question": "Q1?",
+                                "options": [{"label": "A1"}, {"label": "A2"}],
+                            },
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -613,12 +1157,22 @@ class TestWireTailStateReader:
     def test_callback_lookup_uses_short_id(self) -> None:
         """_get_question_option_label should resolve the stable short hash."""
         events = [
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "Pick?", "options": [{"label": "Yes"}, {"label": "No"}]}]},
-            }},
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {
+                                "question": "Pick?",
+                                "options": [{"label": "Yes"}, {"label": "No"}],
+                            }
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         reader = WireTailReader(path)
@@ -631,13 +1185,26 @@ class TestWireTailStateReader:
     def test_callback_lookup_does_not_mutate_production_reader(self) -> None:
         """Callback lookup with a fresh reader must not advance the cached reader."""
         events = [
-            {"type": "context.append_message", "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}},
-            {"type": "context.append_loop_event", "event": {
-                "type": "tool.call",
-                "uuid": "q-1",
-                "name": "AskUserQuestion",
-                "args": {"questions": [{"question": "Pick?", "options": [{"label": "Yes"}]}]},
-            }},
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "q-1",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {"question": "Pick?", "options": [{"label": "Yes"}]}
+                        ]
+                    },
+                },
+            },
         ]
         path = self._make_wire_file(events)
         cached = _get_wire_reader(path)
@@ -647,4 +1214,3 @@ class TestWireTailStateReader:
         parts = question.reply_markup.inline_keyboard[0][0].callback_data.split(":")
         _get_question_option_label(path, parts[1], int(parts[2]), int(parts[3]))
         assert cached._position == position_before
-
