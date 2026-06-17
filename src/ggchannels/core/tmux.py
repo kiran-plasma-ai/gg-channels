@@ -83,7 +83,9 @@ def capture_tmux(project: str, lines: int = 100) -> list[str]:
         return all_lines[-lines:] if len(all_lines) > lines else all_lines
 
     except Exception as e:
-        logger.debug(f"tmux capture error: {e}")
+        logger.debug(
+            f"tmux capture error for {project}: {type(e).__name__}: {e}"
+        )
         return []
 
 
