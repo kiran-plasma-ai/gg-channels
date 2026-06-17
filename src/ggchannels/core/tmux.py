@@ -98,7 +98,8 @@ def capture_tmux(project: str, lines: int = 100) -> list[str] | None:
         return all_lines[-lines:] if len(all_lines) > lines else all_lines
 
     except ObjectDoesNotExist:
-        logger.debug(f"tmux session/pane disappeared for {project}")
+        # Missing session/pane is expected when the monitored session is stopped.
+        # The poll loop logs state transitions, so keep this wrapper quiet.
         return None
     except Exception as e:
         logger.warning(f"tmux capture error for {project}: {type(e).__name__}: {e}")

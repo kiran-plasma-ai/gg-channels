@@ -819,8 +819,10 @@ _MAX_FILES_SENT = 100
 # Max duration to show typing indicator (safety timeout to prevent stuck typing)
 _MAX_TYPING_DURATION = 120
 
-# How often to recapture a dead session to detect recovery automatically
-_DEAD_SESSION_RECHECK_SECONDS = 30
+# How often to recapture a dead session to detect recovery automatically.
+# A dead session is unlikely to come back within seconds, so check rarely
+# to keep logs quiet and reduce tmux/libtmux load.
+_DEAD_SESSION_RECHECK_SECONDS = 300
 
 # Minimum continuous idle time before diagnosing a slow/unresponsive agent.
 # This prevents false alarms when the agent briefly reports IDLE between steps.

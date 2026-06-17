@@ -19,8 +19,8 @@ def test_capture_tmux_returns_none_when_session_missing():
         assert capture_tmux("missing-project", 100) is None
 
 
-def test_capture_tmux_logs_debug_for_object_does_not_exist(caplog):
-    """ObjectDoesNotExist is an expected condition and should be logged at DEBUG."""
+def test_capture_tmux_is_silent_for_object_does_not_exist(caplog):
+    """ObjectDoesNotExist is expected and should not produce log noise."""
     pane = MagicMock()
     pane.capture_pane.side_effect = ObjectDoesNotExist("pane gone")
 
@@ -33,10 +33,7 @@ def test_capture_tmux_logs_debug_for_object_does_not_exist(caplog):
     ):
         assert capture_tmux("project", 100) is None
 
-    assert any(
-        "session/pane disappeared" in record.message for record in caplog.records
-    )
-    assert not any(record.levelno == logging.WARNING for record in caplog.records)
+    assert caplog.records == []
 
 
 def test_capture_tmux_logs_warning_for_unexpected_errors(caplog):
