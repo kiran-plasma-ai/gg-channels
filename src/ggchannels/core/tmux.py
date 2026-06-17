@@ -20,6 +20,7 @@ __all__ = [
     "capture_tmux",
     "send_to_tmux",
     "get_project_path",
+    "tmux_session_exists",
 ]
 
 
@@ -56,6 +57,15 @@ def _get_agent_pane(project: str) -> libtmux.Pane | None:
         return None
 
     return panes[0]
+
+
+def tmux_session_exists(project: str) -> bool:
+    """Check whether a tmux session with the given name exists."""
+    try:
+        server = _get_server()
+        return server.sessions.get(session_name=project) is not None
+    except Exception:
+        return False
 
 
 def capture_tmux(project: str, lines: int = 100) -> list[str]:

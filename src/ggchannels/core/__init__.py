@@ -33,7 +33,7 @@ from gg_core.core import (
 from .file_scanner import ScanError, scan_directory, scan_file
 from .file_uploader import detect_created_files, format_file_list
 from .formatters import format_for_telegram, format_for_voice, format_status
-from .tmux import capture_tmux, get_project_path, send_to_tmux
+from .tmux import capture_tmux, get_project_path, send_to_tmux, tmux_session_exists
 
 __all__ = [
     # Agent (from gg-core)
@@ -68,6 +68,7 @@ __all__ = [
     "capture_tmux",
     "get_project_path",
     "send_to_tmux",
+    "tmux_session_exists",
     # Formatters
     "format_for_telegram",
     "format_for_voice",

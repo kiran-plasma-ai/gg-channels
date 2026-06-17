@@ -751,6 +751,10 @@ class TestPollChatQueue:
                 "ggchannels.telegram.adapter._sent_log_file_for_token",
                 lambda token: tmp_path / "sent-messages.jsonl",
             ),
+            patch(
+                "ggchannels.telegram.adapter.tmux_session_exists",
+                return_value=True,
+            ),
         ):
             dedup = MagicMock()
             dedup.check_and_add.return_value = True

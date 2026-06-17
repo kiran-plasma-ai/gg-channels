@@ -51,6 +51,7 @@ from ggchannels.core import (
     scan_file,
     send_to_tmux,
     start_session,
+    tmux_session_exists,
     validate_project,
 )
 
@@ -853,6 +854,9 @@ class ChatState:
     # Set to True when typing indicator hits the max duration; prevents it from
     # restarting immediately while agent_working remains stuck True.
     typing_timeout_hit: bool = field(default=False)
+    # True when the monitored tmux session is not running. Polls are skipped and
+    # typing is suppressed until the user /switch-es to a running project.
+    session_dead: bool = field(default=False)
     # Outgoing message queue: holds wire-extracted items until rate limit allows
     # sending. Prevents dropping text/questions when they arrive during a rate-
     # limited window.
@@ -1331,6 +1335,24 @@ class TelegramAdapter:
         # Serialize per-chat access to prevent races between poll and handlers
         lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
         async with lock:
+            loop = asyncio.get_running_loop()
+
+            # Dead-session handling: if the tmux session is gone, stop polling this
+            # chat and tell the user to /switch. This prevents stuck typing
+            # indicators and useless capture attempts when the agent crashes or
+            # the session is stopped.
+            if chat.session_dead:
+                if await loop.run_in_executor(None, tmux_session_exists, chat.project):
+                    logger.info(
+                        f"Chat {chat_id}: session {chat.project} is back, resuming polling"
+                    )
+                    chat.session_dead = False
+                else:
+                    _vdebug(
+                        f"Chat {chat_id}: session {chat.project} still dead, skipping poll"
+                    )
+                    return
+
             # If this chat was restored from disk, seed dedup with current content
             # so old wire/tmux output isn't sent as "new" on first poll after restart.
             if chat_id in self._chats_needing_dedup_seed:
@@ -1345,8 +1367,32 @@ class TelegramAdapter:
 
             # Run synchronous tmux/libtmux calls in executor to avoid blocking
             # the event loop for other chats
-            loop = asyncio.get_running_loop()
             full_lines = await loop.run_in_executor(None, capture_tmux, chat.project, 1000)
+
+            # Detect a newly-dead session and go idle after notifying the user once.
+            if not full_lines and not await loop.run_in_executor(
+                None, tmux_session_exists, chat.project
+            ):
+                logger.warning(
+                    f"Chat {chat_id}: tmux session {chat.project} not running, going idle"
+                )
+                chat.session_dead = True
+                chat.waiting_since = None
+                chat.typing_start = None
+                chat.typing_timeout_hit = False
+                try:
+                    await self.bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            f"⚠️ The `{chat.project}` session is not running.\n\n"
+                            f"Use `/switch <project>` to connect to a live session."
+                        ),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Failed to notify chat {chat_id} about dead session: {e}")
+                return
 
             # Detect agent state for typing indicator and error handling.
             # Use our incremental wire tail reader for state detection. This avoids
@@ -1835,6 +1881,7 @@ class TelegramAdapter:
 
             await self.set_chat_project(chat_id, project)
             chat = self.get_chat(chat_id)
+            chat.session_dead = False
 
             if started:
                 await update.message.reply_text(
