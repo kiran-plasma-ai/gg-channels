@@ -51,7 +51,6 @@ from ggchannels.core import (
     scan_file,
     send_to_tmux,
     start_session,
-    tmux_session_exists,
     validate_project,
 )
 
@@ -876,6 +875,7 @@ class ChatState:
             "agent": self.agent,
             "messages_sent": self.messages_sent,
             "errors_seen": self.errors_seen,
+            "session_dead": self.session_dead,
         }
 
     @classmethod
@@ -887,6 +887,7 @@ class ChatState:
             agent=data.get("agent", "kimi"),
             messages_sent=int(data.get("messages_sent", 0)),
             errors_seen=int(data.get("errors_seen", 0)),
+            session_dead=bool(data.get("session_dead", False)),
         )
 
 
@@ -1337,22 +1338,6 @@ class TelegramAdapter:
         async with lock:
             loop = asyncio.get_running_loop()
 
-            # Dead-session handling: if the tmux session is gone, stop polling this
-            # chat and tell the user to /switch. This prevents stuck typing
-            # indicators and useless capture attempts when the agent crashes or
-            # the session is stopped.
-            if chat.session_dead:
-                if await loop.run_in_executor(None, tmux_session_exists, chat.project):
-                    logger.info(
-                        f"Chat {chat_id}: session {chat.project} is back, resuming polling"
-                    )
-                    chat.session_dead = False
-                else:
-                    _vdebug(
-                        f"Chat {chat_id}: session {chat.project} still dead, skipping poll"
-                    )
-                    return
-
             # If this chat was restored from disk, seed dedup with current content
             # so old wire/tmux output isn't sent as "new" on first poll after restart.
             if chat_id in self._chats_needing_dedup_seed:
@@ -1366,33 +1351,47 @@ class TelegramAdapter:
                     logger.warning(f"Chat {chat_id}: failed to seed dedup after restore: {e}")
 
             # Run synchronous tmux/libtmux calls in executor to avoid blocking
-            # the event loop for other chats
+            # the event loop for other chats. None means the session is gone.
             full_lines = await loop.run_in_executor(None, capture_tmux, chat.project, 1000)
 
-            # Detect a newly-dead session and go idle after notifying the user once.
-            if not full_lines and not await loop.run_in_executor(
-                None, tmux_session_exists, chat.project
-            ):
-                logger.warning(
-                    f"Chat {chat_id}: tmux session {chat.project} not running, going idle"
-                )
-                chat.session_dead = True
-                chat.waiting_since = None
-                chat.typing_start = None
-                chat.typing_timeout_hit = False
-                try:
-                    await self.bot.send_message(
-                        chat_id=chat_id,
-                        text=(
-                            f"⚠️ The `{chat.project}` session is not running.\n\n"
-                            f"Use `/switch <project>` to connect to a live session."
-                        ),
+            # Dead-session handling: if the tmux session is gone, stop polling this
+            # chat and tell the user to /switch. This prevents stuck typing
+            # indicators and useless capture attempts when the agent crashes or
+            # the session is stopped.
+            if full_lines is None:
+                if not chat.session_dead:
+                    logger.warning(
+                        f"Chat {chat_id}: tmux session {chat.project} not running, going idle"
                     )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.error(f"Failed to notify chat {chat_id} about dead session: {e}")
+                    chat.session_dead = True
+                    chat.waiting_since = None
+                    chat.typing_start = None
+                    chat.typing_timeout_hit = False
+                    try:
+                        await self.bot.send_message(
+                            chat_id=chat_id,
+                            text=(
+                                f"⚠️ The {chat.project} session is not running.\n\n"
+                                f"Use /switch <project> to connect to a live session."
+                            ),
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(
+                            f"Failed to notify chat {chat_id} about dead session: {e}"
+                        )
+                else:
+                    _vdebug(
+                        f"Chat {chat_id}: session {chat.project} still dead, skipping poll"
+                    )
                 return
+
+            if chat.session_dead:
+                logger.info(
+                    f"Chat {chat_id}: session {chat.project} is back, resuming polling"
+                )
+                chat.session_dead = False
 
             # Detect agent state for typing indicator and error handling.
             # Use our incremental wire tail reader for state detection. This avoids

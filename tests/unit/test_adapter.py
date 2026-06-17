@@ -10,6 +10,58 @@ import pytest
 from ggchannels.core import AgentState
 
 
+@pytest.fixture
+def adapter_fixture(tmp_path):
+    """Create adapter with mocked core dependencies and isolated state file."""
+    state_file = tmp_path / "telegram-chats.json"
+    with (
+        patch("ggchannels.telegram.adapter.capture_tmux", return_value=[]),
+        patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True),
+        patch(
+            "ggchannels.telegram.adapter.extract_since_last_input",
+            return_value=[],
+        ),
+        patch(
+            "ggchannels.telegram.adapter.format_for_telegram",
+            side_effect=lambda lines: "\n".join(lines),
+        ),
+        patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
+        patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
+        patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
+        patch(
+            "ggchannels.telegram.adapter._check_single_instance", return_value=True
+        ),
+        patch("ggchannels.telegram.adapter.start_session", return_value=None),
+        patch(
+            "ggchannels.telegram.adapter.detect_state",
+            return_value=AgentState.IDLE,
+        ),
+        patch(
+            "ggchannels.telegram.adapter._state_file_for_token",
+            lambda token: state_file,
+        ),
+        patch(
+            "ggchannels.telegram.adapter._sent_log_file_for_token",
+            lambda token: tmp_path / "sent-messages.jsonl",
+        ),
+    ):
+        dedup = MagicMock()
+        dedup.check_and_add.return_value = True
+        mock_get_dedup.return_value = dedup
+
+        from ggchannels.telegram.adapter import TelegramAdapter
+
+        adapter = TelegramAdapter(
+            token="test-token",
+            default_project="gg-voice",
+            cold_start_delay=0.0,
+            poll_interval=999,
+        )
+        adapter.bot = MagicMock()
+        adapter.bot.send_message = AsyncMock()
+        yield adapter, tmp_path
+
+
 class TestSwitchBehavior:
     """Test /switch command and per-project routing."""
 
@@ -717,65 +769,10 @@ class TestFileUpload:
 class TestPollChatQueue:
     """Test that _poll_chat queues wire text/questions across rate-limited polls."""
 
-    @pytest.fixture
-    def queued_adapter(self, tmp_path):
-        """Create adapter with mocked wire extraction and a fake wire path."""
-        state_file = tmp_path / "telegram-chats.json"
-        with (
-            patch("ggchannels.telegram.adapter.capture_tmux", return_value=[]),
-            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True),
-            patch(
-                "ggchannels.telegram.adapter.extract_since_last_input",
-                return_value=[],
-            ),
-            patch(
-                "ggchannels.telegram.adapter.format_for_telegram",
-                side_effect=lambda lines: "\n".join(lines),
-            ),
-            patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
-            patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
-            patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
-            patch(
-                "ggchannels.telegram.adapter._check_single_instance", return_value=True
-            ),
-            patch("ggchannels.telegram.adapter.start_session", return_value=None),
-            patch(
-                "ggchannels.telegram.adapter.detect_state",
-                return_value=AgentState.IDLE,
-            ),
-            patch(
-                "ggchannels.telegram.adapter._state_file_for_token",
-                lambda token: state_file,
-            ),
-            patch(
-                "ggchannels.telegram.adapter._sent_log_file_for_token",
-                lambda token: tmp_path / "sent-messages.jsonl",
-            ),
-            patch(
-                "ggchannels.telegram.adapter.tmux_session_exists",
-                return_value=True,
-            ),
-        ):
-            dedup = MagicMock()
-            dedup.check_and_add.return_value = True
-            mock_get_dedup.return_value = dedup
-
-            from ggchannels.telegram.adapter import TelegramAdapter
-
-            adapter = TelegramAdapter(
-                token="test-token",
-                default_project="gg-voice",
-                cold_start_delay=0.0,
-                poll_interval=999,
-            )
-            adapter.bot = MagicMock()
-            adapter.bot.send_message = AsyncMock()
-            yield adapter, tmp_path
-
     @pytest.mark.asyncio
-    async def test_queues_text_and_question_when_rate_limited(self, queued_adapter):
+    async def test_queues_text_and_question_when_rate_limited(self, adapter_fixture):
         """New text and a pending question are queued when rate limit is active."""
-        adapter, tmp_path = queued_adapter
+        adapter, tmp_path = adapter_fixture
         fake_wire = tmp_path / "fake-wire.jsonl"
         fake_wire.write_text("{}")
 
@@ -812,9 +809,9 @@ class TestPollChatQueue:
         adapter.bot.send_message.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_flushes_queued_items_when_rate_limit_cleared(self, queued_adapter):
+    async def test_flushes_queued_items_when_rate_limit_cleared(self, adapter_fixture):
         """Queued text is sent on the next poll after the rate limit clears."""
-        adapter, tmp_path = queued_adapter
+        adapter, tmp_path = adapter_fixture
         fake_wire = tmp_path / "fake-wire.jsonl"
         fake_wire.write_text("{}")
 
@@ -868,9 +865,9 @@ class TestPollChatQueue:
         assert chat.outgoing_question is question
 
     @pytest.mark.asyncio
-    async def test_flushes_question_after_text(self, queued_adapter):
+    async def test_flushes_question_after_text(self, adapter_fixture):
         """After text is flushed, the queued question is sent on the following poll."""
-        adapter, tmp_path = queued_adapter
+        adapter, tmp_path = adapter_fixture
         fake_wire = tmp_path / "fake-wire.jsonl"
         fake_wire.write_text("{}")
 
@@ -925,3 +922,92 @@ class TestPollChatQueue:
         assert calls[1].kwargs["text"] == "What next?"
         assert chat.outgoing_text is None
         assert chat.outgoing_question is None
+
+
+class TestDeadSessionHandling:
+    """Test detection and recovery when a monitored tmux session dies."""
+
+    @pytest.mark.asyncio
+    async def test_detects_dead_session_and_notifies_once(self, adapter_fixture):
+        """When capture_tmux returns None, the chat goes idle and notifies once."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+
+        with patch(
+            "ggchannels.telegram.adapter._find_kimi_wire_path",
+            return_value=None,
+        ), patch(
+            "ggchannels.telegram.adapter.capture_tmux",
+            return_value=None,
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.session_dead is True
+        adapter.bot.send_message.assert_called_once()
+        assert "not running" in adapter.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_does_not_notify_again_while_still_dead(self, adapter_fixture):
+        """After the initial notification, dead polls are silent."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.session_dead = True
+
+        with patch(
+            "ggchannels.telegram.adapter._find_kimi_wire_path",
+            return_value=None,
+        ), patch(
+            "ggchannels.telegram.adapter.capture_tmux",
+            return_value=None,
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.session_dead is True
+        adapter.bot.send_message.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_resumes_when_session_comes_back(self, adapter_fixture):
+        """A dead chat resumes polling when capture starts returning lines."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.session_dead = True
+
+        with patch(
+            "ggchannels.telegram.adapter._find_kimi_wire_path",
+            return_value=None,
+        ), patch(
+            "ggchannels.telegram.adapter.capture_tmux",
+            return_value=["new output"],
+        ), patch(
+            "ggchannels.telegram.adapter.detect_state_from_lines",
+            return_value=AgentState.IDLE,
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.session_dead is False
+
+    @pytest.mark.asyncio
+    async def test_switch_resets_session_dead(self, adapter_fixture):
+        """/switch clears the session_dead flag."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.session_dead = True
+
+        update = MagicMock()
+        update.effective_chat.id = 123
+        update.message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = ["websites"]
+        context.bot.send_chat_action = AsyncMock()
+
+        with patch.object(
+            adapter,
+            "_ensure_session",
+            return_value=(True, None),
+        ), patch(
+            "ggchannels.telegram.adapter.validate_project",
+            return_value=None,
+        ):
+            await adapter._handle_switch(update, context)
+
+        assert chat.session_dead is False

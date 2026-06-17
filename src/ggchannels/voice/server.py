@@ -134,8 +134,12 @@ def save_history(project: str, entry: dict) -> None:
 
 
 def _capture_tmux(project: str, lines: int = 50) -> list[str]:
-    """Capture output from tmux."""
-    return capture_tmux(project, lines)  # type: ignore[no-any-return]
+    """Capture output from tmux.
+
+    Treats a missing session as empty output so the voice server can time out
+    gracefully rather than crashing.
+    """
+    return capture_tmux(project, lines) or []
 
 
 def _send_to_tmux(project: str, message: str) -> bool:

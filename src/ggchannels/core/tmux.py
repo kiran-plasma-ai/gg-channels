@@ -64,11 +64,14 @@ def tmux_session_exists(project: str) -> bool:
     try:
         server = _get_server()
         return server.sessions.get(session_name=project) is not None
-    except Exception:
+    except Exception as e:
+        logger.warning(
+            f"tmux session check failed for {project}: {type(e).__name__}: {e}"
+        )
         return False
 
 
-def capture_tmux(project: str, lines: int = 100) -> list[str]:
+def capture_tmux(project: str, lines: int = 100) -> list[str] | None:
     """Capture output from tmux session with error handling.
 
     Captures from window 0 (the agent window) to avoid picking up
@@ -79,13 +82,14 @@ def capture_tmux(project: str, lines: int = 100) -> list[str]:
         lines: Number of lines to capture
 
     Returns:
-        List of lines, or empty list on error
+        List of lines, or None if the session/pane does not exist.
+        Returns an empty list if the session exists but has no output.
     """
     try:
         pane = _get_agent_pane(project)
         if not pane:
             logger.debug(f"Session/pane not found for {project}")
-            return []
+            return None
 
         all_lines = pane.capture_pane(
             start="-", join_wrapped=True, escape_sequences=True
@@ -93,10 +97,10 @@ def capture_tmux(project: str, lines: int = 100) -> list[str]:
         return all_lines[-lines:] if len(all_lines) > lines else all_lines
 
     except Exception as e:
-        logger.debug(
+        logger.warning(
             f"tmux capture error for {project}: {type(e).__name__}: {e}"
         )
-        return []
+        return None
 
 
 def send_to_tmux(project: str, message: str) -> bool:
