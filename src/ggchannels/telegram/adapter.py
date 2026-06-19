@@ -306,8 +306,23 @@ class WireTailReader:
 
     @staticmethod
     def _is_real_user_message(event: dict) -> bool:
-        """Return True for real user messages, skip system-reminder pseudo-messages."""
-        if event.get("type") != "context.append_message":
+        """Return True for real user messages, skip system-reminder pseudo-messages.
+
+        Handles both the legacy context.append_message format and the newer
+        turn.prompt format used by recent kimi-code versions.
+        """
+        event_type = event.get("type")
+
+        if event_type == "turn.prompt":
+            input_items = event.get("input", [])
+            if not input_items:
+                return False
+            first = input_items[0]
+            if isinstance(first, dict) and first.get("type") == "text":
+                return not str(first.get("text", "")).startswith("<system-reminder>")
+            return False
+
+        if event_type != "context.append_message":
             return False
         msg = event.get("message", {})
         if msg.get("role") != "user":

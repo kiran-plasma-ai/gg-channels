@@ -5,8 +5,8 @@
 #
 # This sandbox restricts the AI agent to only access:
 # 1. Its project directory (~/PROJECTNAME)
-# 2. Required tools (~/.local for kimi-cli)
-# 3. Agent configs (~/.kimi, ~/.agents)
+# 2. Required tools (~/.local for uv/python/pip)
+# 3. Agent configs (~/.kimi, ~/.agents, ~/.kimi-code)
 # 4. System files (read-only)
 #
 # Usage:
@@ -29,8 +29,9 @@ Environment="AGENT_CMD=bwrap \
   --bind %h/.local %h/.local \
   --bind %h/.kimi %h/.kimi \
   --bind %h/.agents %h/.agents \
+  --bind %h/.kimi-code %h/.kimi-code \
   --chdir %h/%i \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.local/bin/kimi-cli -S %i --yes"
+  %h/.kimi-code/bin/kimi -C"

@@ -688,6 +688,71 @@ class TestWireTailReader:
         result = reader.read()
         assert result == ["Answer after reminder"]
 
+    def test_turn_prompt_resets_response_window(self) -> None:
+        """turn.prompt should be treated as a real user message boundary."""
+        events = [
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "first question"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "Old answer"},
+                },
+            },
+            {
+                "type": "turn.prompt",
+                "input": [{"type": "text", "text": "second question"}],
+                "origin": {"kind": "user"},
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "New answer"},
+                },
+            },
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["New answer"]
+
+    def test_turn_prompt_skips_system_reminder(self) -> None:
+        """turn.prompt with system-reminder text should not reset response window."""
+        events = [
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "real question"}],
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "content.part",
+                    "part": {"type": "text", "text": "Real answer"},
+                },
+            },
+            {
+                "type": "turn.prompt",
+                "input": [
+                    {"type": "text", "text": "<system-reminder>\nSomething"}
+                ],
+                "origin": {"kind": "user"},
+            },
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        result = reader.read()
+        assert result == ["Real answer"]
+
 
 class TestWireTailStateReader:
     """Test WireTailStateReader incremental state detection."""
