@@ -525,6 +525,86 @@ class TestSendToTmux:
         assert "Failed" in update.message.reply_text.call_args[0][0]
 
 
+class TestClearCommand:
+    """Test /clear command behavior."""
+
+    @pytest.mark.asyncio
+    async def test_handle_clear_sends_clear_and_resets_caches(self, adapter_fixture):
+        """_handle_clear sends /clear, resets dedup and wire readers."""
+        from ggchannels.telegram import adapter as adapter_module
+
+        adapter, tmp_path = adapter_fixture
+        adapter.get_chat(789)
+
+        with (
+            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True) as mock_send,
+            patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=tmp_path / "wire.jsonl",
+            ),
+        ):
+            dedup = MagicMock()
+            mock_get_dedup.return_value = dedup
+            wire_key = str(tmp_path / "wire.jsonl")
+            adapter_module._wire_readers[wire_key] = MagicMock()
+            adapter_module._wire_state_readers[wire_key] = MagicMock()
+
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=789)
+            update.message = MagicMock()
+            update.message.reply_text = AsyncMock()
+            context = MagicMock()
+
+            await adapter._handle_clear(update, context)
+
+            mock_send.assert_called_once_with("gg-voice", "/clear")
+            dedup.reset.assert_called_once_with("gg-voice")
+            assert wire_key not in adapter_module._wire_readers
+            assert wire_key not in adapter_module._wire_state_readers
+            update.message.reply_text.assert_called_once()
+            assert "Cleared" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_handle_clear_dead_session_replies_error(self, adapter_fixture):
+        """_handle_clear replies error when session is dead."""
+        adapter, _ = adapter_fixture
+        chat = adapter.get_chat(790)
+        chat.session_dead = True
+
+        update = MagicMock()
+        update.effective_chat = MagicMock(id=790)
+        update.message = MagicMock()
+        update.message.reply_text = AsyncMock()
+        context = MagicMock()
+
+        await adapter._handle_clear(update, context)
+
+        update.message.reply_text.assert_called_once()
+        assert "not running" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_handle_clear_failure_replies_error(self, adapter_fixture):
+        """_handle_clear replies error when send_to_tmux fails."""
+        adapter, _ = adapter_fixture
+        adapter.get_chat(791)
+
+        with patch(
+            "ggchannels.telegram.adapter.send_to_tmux", return_value=False
+        ) as mock_send:
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=791)
+            update.message = MagicMock()
+            update.message.reply_text = AsyncMock()
+            context = MagicMock()
+
+            await adapter._handle_clear(update, context)
+
+            mock_send.assert_called_once_with("gg-voice", "/clear")
+            update.message.reply_text.assert_called_once()
+            assert "Failed" in update.message.reply_text.call_args[0][0]
+
+
 class TestFileUpload:
     """Test document and photo upload handlers."""
 

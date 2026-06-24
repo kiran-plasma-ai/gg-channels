@@ -1192,6 +1192,7 @@ class TelegramAdapter:
         self.app.add_handler(CommandHandler("files", self._handle_files))
         # Legacy alias: /connect does the same as /switch
         self.app.add_handler(CommandHandler("connect", self._handle_connect))
+        self.app.add_handler(CommandHandler("clear", self._handle_clear))
         self.app.add_handler(CallbackQueryHandler(self._handle_callback_query))
         self.app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
@@ -1246,6 +1247,7 @@ class TelegramAdapter:
             BotCommand("projects", "List running projects"),
             BotCommand("diagnose", "Show what the bot sees"),
             BotCommand("files", "List or send files from project"),
+            BotCommand("clear", "Clear the agent session context"),
             BotCommand("status", "Show bot status"),
             BotCommand("help", "Show available commands"),
         ]
@@ -1944,6 +1946,7 @@ class TelegramAdapter:
             f"/switch `<name>` - Switch to or start a project\n"
             f"/projects - List running projects\n"
             f"/status - Show bot status\n"
+            f"/clear - Clear the agent session context\n"
             f"/help - Show this help\n\n"
             f"Send messages or upload files to interact with the AI agent.",
             parse_mode="Markdown",
@@ -1977,6 +1980,7 @@ class TelegramAdapter:
             f"`/switch <name>` - Switch to or start a project\n"
             f"`/projects` - List running projects\n"
             f"`/status` - Show bot status\n"
+            f"`/clear` - Clear the agent session context\n"
             f"`/help` - Show this help\n\n"
             f"*Tips:*\n"
             f"• Send messages to chat with the AI agent\n"
@@ -1992,6 +1996,49 @@ class TelegramAdapter:
     async def _handle_connect(self, update: Update, context: CallbackContext) -> None:
         """Handle /connect command — starts project if not running."""
         await self._handle_connect_or_switch(update, context, command="connect")
+
+    async def _handle_clear(self, update: Update, context: CallbackContext) -> None:
+        """Handle /clear command — clear the agent session context.
+
+        Sends `/clear` to the project session and resets local caches
+        (wire reader, dedup) so the next response is treated as fresh.
+        """
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        project = chat.project
+
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            assert update.message is not None
+            if chat.session_dead:
+                await update.message.reply_text(
+                    f"⚠️ The `{project}` session is not running.\n"
+                    f"Start it first with `/switch {project}`.",
+                    parse_mode="Markdown",
+                )
+                return
+
+            loop = asyncio.get_running_loop()
+            success = await loop.run_in_executor(None, send_to_tmux, project, "/clear")
+            if not success:
+                await update.message.reply_text(
+                    f"❌ Failed to send /clear to `{project}`.",
+                    parse_mode="Markdown",
+                )
+                return
+
+            # Reset local caches so we don't re-send pre-clear output.
+            get_dedup().reset(project)
+            wire_path = _find_kimi_wire_path(project)
+            if wire_path is not None:
+                _wire_readers.pop(str(wire_path), None)
+                _wire_state_readers.pop(str(wire_path), None)
+
+            await update.message.reply_text(
+                f"🧹 Cleared `{project}` session context.",
+                parse_mode="Markdown",
+            )
 
     async def _handle_connect_or_switch(
         self, update: Update, context: CallbackContext, *, command: str
