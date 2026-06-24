@@ -556,14 +556,18 @@ class TestClearCommand:
             update.message.reply_text = AsyncMock()
             context = MagicMock()
 
-            await adapter._handle_clear(update, context)
+            try:
+                await adapter._handle_clear(update, context)
 
-            mock_send.assert_called_once_with("gg-voice", "/clear")
-            dedup.reset.assert_called_once_with("gg-voice")
-            assert wire_key not in adapter_module._wire_readers
-            assert wire_key not in adapter_module._wire_state_readers
-            update.message.reply_text.assert_called_once()
-            assert "Cleared" in update.message.reply_text.call_args[0][0]
+                mock_send.assert_called_once_with("gg-voice", "/clear")
+                dedup.reset.assert_called_once_with("gg-voice")
+                assert wire_key not in adapter_module._wire_readers
+                assert wire_key not in adapter_module._wire_state_readers
+                update.message.reply_text.assert_called_once()
+                assert "Cleared" in update.message.reply_text.call_args[0][0]
+            finally:
+                adapter_module._wire_readers.pop(wire_key, None)
+                adapter_module._wire_state_readers.pop(wire_key, None)
 
     @pytest.mark.asyncio
     async def test_handle_clear_dead_session_replies_error(self, adapter_fixture):
@@ -603,6 +607,35 @@ class TestClearCommand:
             mock_send.assert_called_once_with("gg-voice", "/clear")
             update.message.reply_text.assert_called_once()
             assert "Failed" in update.message.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_handle_clear_invalid_project_replies_error(self, adapter_fixture):
+        """_handle_clear replies error for an invalid project name."""
+        from gg_core._errors import ValidationError
+
+        adapter, _ = adapter_fixture
+        chat = adapter.get_chat(792)
+        chat.project = "bad;name"
+
+        def real_validate(name):
+            if ";" in name:
+                raise ValidationError("invalid character")
+
+        with (
+            patch("ggchannels.telegram.adapter.send_to_tmux") as mock_send,
+            patch("ggchannels.telegram.adapter.validate_project", side_effect=real_validate),
+        ):
+            update = MagicMock()
+            update.effective_chat = MagicMock(id=792)
+            update.message = MagicMock()
+            update.message.reply_text = AsyncMock()
+            context = MagicMock()
+
+            await adapter._handle_clear(update, context)
+
+            mock_send.assert_not_called()
+            update.message.reply_text.assert_called_once()
+            assert "Invalid project name" in update.message.reply_text.call_args[0][0]
 
 
 class TestFileUpload:

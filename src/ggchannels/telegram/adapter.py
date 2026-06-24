@@ -2011,6 +2011,15 @@ class TelegramAdapter:
         lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
         async with lock:
             assert update.message is not None
+            try:
+                validate_project(project)
+            except Exception as e:
+                await update.message.reply_text(
+                    f"❌ Invalid project name `{project}`: {e}",
+                    parse_mode="Markdown",
+                )
+                return
+
             if chat.session_dead:
                 await update.message.reply_text(
                     f"⚠️ The `{project}` session is not running.\n"
@@ -2034,6 +2043,10 @@ class TelegramAdapter:
             if wire_path is not None:
                 _wire_readers.pop(str(wire_path), None)
                 _wire_state_readers.pop(str(wire_path), None)
+
+            # Drop any queued messages that belong to the pre-clear context.
+            chat.outgoing_text = None
+            chat.outgoing_question = None
 
             await update.message.reply_text(
                 f"🧹 Cleared `{project}` session context.",
