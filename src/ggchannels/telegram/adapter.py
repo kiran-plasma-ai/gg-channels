@@ -40,6 +40,7 @@ from ggchannels.core import (
     SessionExists,
     capture_tmux,
     detect_created_files,
+    detect_quota_error,
     detect_state,
     detect_state_from_lines,
     extract_since_last_input,
@@ -897,6 +898,9 @@ class ChatState:
     # limited window.
     outgoing_text: list[str] | None = field(default=None)
     outgoing_question: WireQuestion | None = field(default=None)
+    # True after we notify the user about a provider quota error. Reset when the
+    # error disappears so we can notify again if it recurs later.
+    quota_notified: bool = field(default=False)
 
     def mark_file_sent(self, file_key: str) -> None:
         """Mark a file as sent, with automatic eviction via bounded deque."""
@@ -1408,6 +1412,37 @@ class TelegramAdapter:
             full_lines = await loop.run_in_executor(
                 None, capture_tmux, chat.project, 1000
             )
+
+            # Quota / usage-limit detection. If the agent hit its provider quota,
+            # notify the user once and stop polling this chat until recovery.
+            quota_error = await loop.run_in_executor(
+                None, detect_quota_error, full_lines or []
+            )
+            if quota_error:
+                if not getattr(chat, "quota_notified", False):
+                    logger.warning(
+                        f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
+                    )
+                    chat.quota_notified = True
+                    try:
+                        await self.bot.send_message(
+                            chat_id=chat_id,
+                            text=(
+                                f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
+                                f"The agent reported:\n<pre>{quota_error[:400]}</pre>\n\n"
+                                f"Polling paused until the quota refreshes."
+                            ),
+                            parse_mode="HTML",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(
+                            f"Failed to notify chat {chat_id} about quota error: {e}"
+                        )
+                return
+            else:
+                chat.quota_notified = False
 
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing

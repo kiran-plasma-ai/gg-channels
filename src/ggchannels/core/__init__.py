@@ -14,6 +14,7 @@ from gg_core.core import (
     Deduplicator,
     LineType,
     capture_pane,
+    detect_quota_error,
     detect_state,
     detect_state_from_lines,
     extract_agent_output,
@@ -60,6 +61,7 @@ __all__ = [
     "detect_state_from_lines",
     "is_working_from_lines",
     "is_idle_from_lines",
+    "detect_quota_error",
     # Tmux (from gg-core)
     "capture_pane",
     "get_pane",
