@@ -902,6 +902,9 @@ class ChatState:
     # True after we notify the user about a provider quota error. Reset when the
     # error disappears so we can notify again if it recurs later.
     quota_notified: bool = field(default=False)
+    # Transient: throttle quota checks while waiting for a response.
+    _QUOTA_CHECK_INTERVAL = 10.0
+    last_quota_check: float | None = field(default=None)
 
     def mark_file_sent(self, file_key: str) -> None:
         """Mark a file as sent, with automatic eviction via bounded deque."""
@@ -923,16 +926,15 @@ class ChatState:
     @classmethod
     def from_dict(cls, data: dict) -> ChatState:
         """Deserialize from dict. Transient fields are reset."""
-        state = cls(
+        return cls(
             chat_id=int(data["chat_id"]),
             project=data.get("project", "gg-manager"),
             agent=data.get("agent", "kimi"),
             messages_sent=int(data.get("messages_sent", 0)),
             errors_seen=int(data.get("errors_seen", 0)),
             session_dead=bool(data.get("session_dead", False)),
+            quota_notified=bool(data.get("quota_notified", False)),
         )
-        state.quota_notified = bool(data.get("quota_notified", False))
-        return state
 
 
 # ---------------------------------------------------------------------------
@@ -1418,9 +1420,12 @@ class TelegramAdapter:
             )
 
             # Quota / usage-limit detection. Only check while we are waiting for
-            # a response; the error text is static in the pane so checking on
-            # every idle poll would be wasted work.
-            if chat.waiting_since is not None:
+            # a response; throttle to once every _QUOTA_CHECK_INTERVAL seconds.
+            if chat.waiting_since is not None and (
+                chat.last_quota_check is None
+                or now - chat.last_quota_check >= ChatState._QUOTA_CHECK_INTERVAL
+            ):
+                chat.last_quota_check = now
                 quota_error = await loop.run_in_executor(
                     None, detect_quota_error, full_lines or []
                 )
@@ -1436,7 +1441,7 @@ class TelegramAdapter:
                                 text=(
                                     f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
                                     f"The agent reported:\n<pre>{html.escape(quota_error[:400])}</pre>\n\n"
-                                    f"Polling paused until the quota refreshes."
+                                    f"I will skip responses from this session until the quota clears."
                                 ),
                                 parse_mode="HTML",
                             )
@@ -2173,6 +2178,7 @@ class TelegramAdapter:
         chat.waiting_idle_since = None
         chat.typing_start = None
         chat.quota_notified = False
+        chat.last_quota_check = None
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
         """Handle /projects command."""
@@ -2733,6 +2739,7 @@ class TelegramAdapter:
                 chat.last_typing = time.time()
                 chat.typing_start = time.time()
                 chat.quota_notified = False
+                chat.last_quota_check = None
                 chat.typing_timeout_hit = False
                 self._save_chats()
             else:
@@ -2751,6 +2758,7 @@ class TelegramAdapter:
                         chat.last_typing = time.time()
                         chat.typing_start = time.time()
                         chat.quota_notified = False
+                        chat.last_quota_check = None
                         chat.typing_timeout_hit = False
                         self._save_chats()
                         await update.message.reply_text(
