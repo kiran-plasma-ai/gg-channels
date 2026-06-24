@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import hashlib
+import html
 import json
 import logging
 import os
@@ -916,12 +917,13 @@ class ChatState:
             "messages_sent": self.messages_sent,
             "errors_seen": self.errors_seen,
             "session_dead": self.session_dead,
+            "quota_notified": self.quota_notified,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> ChatState:
         """Deserialize from dict. Transient fields are reset."""
-        return cls(
+        state = cls(
             chat_id=int(data["chat_id"]),
             project=data.get("project", "gg-manager"),
             agent=data.get("agent", "kimi"),
@@ -929,6 +931,8 @@ class ChatState:
             errors_seen=int(data.get("errors_seen", 0)),
             session_dead=bool(data.get("session_dead", False)),
         )
+        state.quota_notified = bool(data.get("quota_notified", False))
+        return state
 
 
 # ---------------------------------------------------------------------------
@@ -1413,36 +1417,36 @@ class TelegramAdapter:
                 None, capture_tmux, chat.project, 1000
             )
 
-            # Quota / usage-limit detection. If the agent hit its provider quota,
-            # notify the user once and stop polling this chat until recovery.
-            quota_error = await loop.run_in_executor(
-                None, detect_quota_error, full_lines or []
-            )
-            if quota_error:
-                if not getattr(chat, "quota_notified", False):
-                    logger.warning(
-                        f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
-                    )
-                    chat.quota_notified = True
-                    try:
-                        await self.bot.send_message(
-                            chat_id=chat_id,
-                            text=(
-                                f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
-                                f"The agent reported:\n<pre>{quota_error[:400]}</pre>\n\n"
-                                f"Polling paused until the quota refreshes."
-                            ),
-                            parse_mode="HTML",
+            # Quota / usage-limit detection. Only check while we are waiting for
+            # a response; the error text is static in the pane so checking on
+            # every idle poll would be wasted work.
+            if chat.waiting_since is not None:
+                quota_error = await loop.run_in_executor(
+                    None, detect_quota_error, full_lines or []
+                )
+                if quota_error:
+                    if not chat.quota_notified:
+                        logger.warning(
+                            f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
                         )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to notify chat {chat_id} about quota error: {e}"
-                        )
-                return
-            else:
-                chat.quota_notified = False
+                        chat.quota_notified = True
+                        try:
+                            await self.bot.send_message(
+                                chat_id=chat_id,
+                                text=(
+                                    f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
+                                    f"The agent reported:\n<pre>{html.escape(quota_error[:400])}</pre>\n\n"
+                                    f"Polling paused until the quota refreshes."
+                                ),
+                                parse_mode="HTML",
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            logger.error(
+                                f"Failed to notify chat {chat_id} about quota error: {e}"
+                            )
+                    return
 
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing
@@ -2168,6 +2172,7 @@ class TelegramAdapter:
         chat.waiting_since = time.time()
         chat.waiting_idle_since = None
         chat.typing_start = None
+        chat.quota_notified = False
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
         """Handle /projects command."""
@@ -2727,6 +2732,7 @@ class TelegramAdapter:
                 chat.waiting_idle_since = None
                 chat.last_typing = time.time()
                 chat.typing_start = time.time()
+                chat.quota_notified = False
                 chat.typing_timeout_hit = False
                 self._save_chats()
             else:
@@ -2744,6 +2750,7 @@ class TelegramAdapter:
                         chat.waiting_idle_since = None
                         chat.last_typing = time.time()
                         chat.typing_start = time.time()
+                        chat.quota_notified = False
                         chat.typing_timeout_hit = False
                         self._save_chats()
                         await update.message.reply_text(
