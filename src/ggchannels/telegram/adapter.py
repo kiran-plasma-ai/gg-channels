@@ -23,7 +23,14 @@ from pathlib import Path
 
 # Note: SessionError, SessionExists, start_session, list_sessions
 # are now re-exported from ggchannels.core for consistency
-from telegram import Bot, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    Bot,
+    BotCommand,
+    BotCommandScopeDefault,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.error import Conflict, TimedOut
 from telegram.ext import (
     Application,
@@ -1211,7 +1218,12 @@ class TelegramAdapter:
             if self.app.post_init:
                 await self.app.post_init(self.app)
             await self.app.start()
-            await self.app.updater.start_polling()  # type: ignore[union-attr]
+            # Ensure no stale webhook is active and drop old updates that may
+            # have accumulated while the adapter was down.
+            await self.bot.delete_webhook(drop_pending_updates=True)
+            await self.app.updater.start_polling(
+                drop_pending_updates=True  # type: ignore[union-attr]
+            )
         except Conflict as e:
             logger.error("=" * 60)
             logger.error("TELEGRAM BOT CONFLICT ERROR")
@@ -1251,11 +1263,21 @@ class TelegramAdapter:
             BotCommand("status", "Show bot status"),
             BotCommand("help", "Show available commands"),
         ]
-        try:
-            await application.bot.set_my_commands(commands)
-            logger.info("Telegram bot commands registered")
-        except Exception as e:
-            logger.warning(f"Failed to set bot commands: {e}")
+        for attempt in range(1, 4):
+            try:
+                await application.bot.set_my_commands(
+                    commands, scope=BotCommandScopeDefault()
+                )
+                logger.info("Telegram bot commands registered")
+                return
+            except TimedOut:
+                if attempt == 3:
+                    logger.warning("Timed out setting bot commands after 3 attempts")
+                else:
+                    await asyncio.sleep(1)
+            except Exception as e:
+                logger.warning(f"Failed to set bot commands: {e}")
+                return
 
     async def stop(self) -> None:
         """Stop the bot."""
@@ -2845,13 +2867,15 @@ async def run(token: str, default_project: str = "gg-manager") -> None:
     # Start health endpoint
     health_server = await _start_health_server()
 
-    # Retry startup on network errors (exponential backoff)
+    # Retry startup on transient Telegram errors (exponential backoff).
+    # Conflict can occur when a previous instance is still releasing its
+    # getUpdates connection during a restart.
     max_retries = 10
     for attempt in range(1, max_retries + 1):
         try:
             await adapter.start()
             break
-        except TimedOut as e:
+        except (TimedOut, Conflict) as e:
             if attempt == max_retries:
                 logger.error(f"Startup failed after {max_retries} retries: {e}")
                 health_server.close()
@@ -2859,8 +2883,8 @@ async def run(token: str, default_project: str = "gg-manager") -> None:
                 raise
             delay = min(2**attempt, 60)
             logger.warning(
-                f"Telegram connection timed out (attempt {attempt}/{max_retries}), "
-                f"retrying in {delay}s..."
+                f"Telegram {type(e).__name__} on startup "
+                f"(attempt {attempt}/{max_retries}), retrying in {delay}s..."
             )
             await asyncio.sleep(delay)
 
