@@ -1559,11 +1559,13 @@ class TelegramAdapter:
                 chat.typing_start and now - chat.typing_start > _MAX_TYPING_DURATION
             )
             if timed_out:
-                logger.debug(
-                    f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
-                )
+                if not chat.typing_timeout_hit:
+                    logger.debug(
+                        f"Chat {chat_id}: typing timeout ({_MAX_TYPING_DURATION}s), forcing stop"
+                    )
                 chat.waiting_since = None
                 chat.waiting_idle_since = None
+                chat.typing_start = None
                 chat.typing_timeout_hit = True
 
             should_type = chat.waiting_since or agent_working
