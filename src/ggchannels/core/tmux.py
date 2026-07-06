@@ -7,7 +7,6 @@ Deduplication is provided by gg_core.core.Deduplicator.
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 
 import libtmux
@@ -137,11 +136,11 @@ def send_to_tmux(project: str, message: str) -> bool:
         if not text:
             return True
 
-        # Type the message literally, wait briefly for the input box to catch
-        # up, then send a raw carriage return as the Enter/Return key.
-        pane.send_keys(text, literal=True, enter=False)
-        time.sleep(0.05)
-        pane.send_keys("\r", literal=True, enter=False)
+        # Send the text and the submit carriage return in a single literal
+        # send-keys call. Sending them together guarantees ordering and avoids
+        # the timing window where prompt_toolkit-based input boxes can treat
+        # Enter as a newline (Shift+Enter).
+        pane.send_keys(text + "\r", literal=True, enter=False)
         return True
 
     except Exception as e:

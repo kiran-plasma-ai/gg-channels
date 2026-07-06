@@ -63,9 +63,7 @@ def test_send_to_tmux_sends_literal_text_then_cr():
     ):
         assert send_to_tmux("project", "hello world") is True
 
-    assert pane.send_keys.call_count == 2
-    pane.send_keys.assert_any_call("hello world", literal=True, enter=False)
-    pane.send_keys.assert_any_call("\r", literal=True, enter=False)
+    pane.send_keys.assert_called_once_with("hello world\r", literal=True, enter=False)
 
 
 def test_send_to_tmux_strips_trailing_newlines():
@@ -78,8 +76,7 @@ def test_send_to_tmux_strips_trailing_newlines():
     ):
         assert send_to_tmux("project", "hello\n\r") is True
 
-    pane.send_keys.assert_any_call("hello", literal=True, enter=False)
-    pane.send_keys.assert_any_call("\r", literal=True, enter=False)
+    pane.send_keys.assert_called_once_with("hello\r", literal=True, enter=False)
 
 
 def test_send_to_tmux_returns_false_when_session_missing():
