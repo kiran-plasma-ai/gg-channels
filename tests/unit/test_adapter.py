@@ -1232,8 +1232,8 @@ class TestDiagnosisRefinement:
         """After continuous idle timeout, a non-alarmist message is sent."""
         adapter, tmp_path = adapter_fixture
         chat = adapter.get_chat(123)
-        chat.waiting_since = time.time() - 120
-        chat.waiting_idle_since = time.time() - 70
+        chat.waiting_since = time.time() - 300
+        chat.waiting_idle_since = time.time() - 200
 
         with (
             patch(
@@ -1263,8 +1263,8 @@ class TestDiagnosisRefinement:
         """A pending response clears waiting state before diagnosis."""
         adapter, tmp_path = adapter_fixture
         chat = adapter.get_chat(123)
-        chat.waiting_since = time.time() - 120
-        chat.waiting_idle_since = time.time() - 70
+        chat.waiting_since = time.time() - 300
+        chat.waiting_idle_since = time.time() - 200
 
         wire_path = tmp_path / "wire.jsonl"
         wire_path.write_text(
@@ -1293,3 +1293,38 @@ class TestDiagnosisRefinement:
         text = kwargs.get("text") or args[1]
         assert "taking longer" not in text.lower()
         assert chat.waiting_since is None
+
+    @pytest.mark.asyncio
+    async def test_question_clears_waiting_state(self, adapter_fixture):
+        """Sending a question clears waiting state so diagnosis doesn't fire."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 300
+        chat.waiting_idle_since = time.time() - 200
+
+        wire_path = tmp_path / "wire.jsonl"
+        # Wire contains an AskUserQuestion tool call event
+        wire_path.write_text(
+            '{"type": "context.append_loop_event", "event": {"type": "tool.call", "name": "AskUserQuestion", "uuid": "q1-uuid", "args": {"questions": [{"message": "Pick one", "options": [{"label": "A", "value": "a"}]}]}}}\n'
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire_path,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=["line"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.WORKING,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        # Question should be sent, diagnosis should not, and waiting state cleared.
+        assert adapter.bot.send_message.call_count == 1
+        assert chat.waiting_since is None
+        assert chat.waiting_idle_since is None

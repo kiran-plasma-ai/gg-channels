@@ -849,8 +849,9 @@ _MAX_TYPING_DURATION = 120
 _DEAD_SESSION_RECHECK_SECONDS = 300
 
 # Minimum continuous idle time before diagnosing a slow/unresponsive agent.
-# This prevents false alarms when the agent briefly reports IDLE between steps.
-_DIAGNOSE_IDLE_TIMEOUT_SECONDS = 60
+# This prevents false alarms when the agent briefly reports IDLE between steps
+# or when the user is simply reading a long response.
+_DIAGNOSE_IDLE_TIMEOUT_SECONDS = 180
 
 # Where to persist chat-to-project mappings across restarts
 _STATE_DIR = Path.home() / ".cache" / "gg-channels"
@@ -1779,10 +1780,12 @@ class TelegramAdapter:
                         logger.info(
                             f"Sent question to chat {chat_id}: {chat.outgoing_question.text[:100]}"
                         )
-                        if not agent_working:
-                            chat.waiting_since = None
-                            chat.waiting_idle_since = None
-                            chat.typing_start = None
+                        # Clear waiting state when we send a question. The bot is now
+                        # waiting for the user to tap an option, not for the agent to
+                        # respond, so the idle-diagnosis timer must not fire.
+                        chat.waiting_since = None
+                        chat.waiting_idle_since = None
+                        chat.typing_start = None
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
