@@ -53,8 +53,8 @@ def test_capture_tmux_logs_warning_for_unexpected_errors(caplog):
     assert any("tmux capture error" in record.message for record in caplog.records)
 
 
-def test_send_to_tmux_sends_text_then_enter():
-    """Messages are typed and submitted with an explicit Return key."""
+def test_send_to_tmux_sends_literal_text_then_cr():
+    """Messages are typed literally and submitted with a raw carriage return."""
     pane = MagicMock()
 
     with patch(
@@ -63,8 +63,9 @@ def test_send_to_tmux_sends_text_then_enter():
     ):
         assert send_to_tmux("project", "hello world") is True
 
-    pane.send_keys.assert_called_once_with("hello world", enter=False)
-    pane.enter.assert_called_once()
+    assert pane.send_keys.call_count == 2
+    pane.send_keys.assert_any_call("hello world", literal=True, enter=False)
+    pane.send_keys.assert_any_call("\r", literal=True, enter=False)
 
 
 def test_send_to_tmux_strips_trailing_newlines():
@@ -77,8 +78,8 @@ def test_send_to_tmux_strips_trailing_newlines():
     ):
         assert send_to_tmux("project", "hello\n\r") is True
 
-    pane.send_keys.assert_called_once_with("hello", enter=False)
-    pane.enter.assert_called_once()
+    pane.send_keys.assert_any_call("hello", literal=True, enter=False)
+    pane.send_keys.assert_any_call("\r", literal=True, enter=False)
 
 
 def test_send_to_tmux_returns_false_when_session_missing():

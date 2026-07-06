@@ -7,6 +7,7 @@ Deduplication is provided by gg_core.core.Deduplicator.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import libtmux
@@ -112,11 +113,12 @@ def send_to_tmux(project: str, message: str) -> bool:
     Sends to window 0 (the agent window) to ensure message
     reaches the agent even if user is on another window.
 
-    We send the text without implicit Enter, then press Enter separately.
-    Relying on libtmux's ``enter=True`` default left messages in the
-    kimi-cli input box (behaving like Shift+Enter) instead of submitting
-    them. Sending Enter via ``pane.enter()`` explicitly sends the Return
-    key that prompt_toolkit-based input boxes expect.
+    The text is sent as literal bytes so brackets/punctuation are not
+    interpreted as tmux key names. A literal carriage return (``\\r``) is
+    sent as the submit key, because tmux's ``send-keys Enter`` can be
+    mapped to a newline (Shift+Enter) in some terminal configurations.
+    A tiny delay between typing and submission gives prompt_toolkit-based
+    input boxes time to process the characters.
 
     Args:
         project: Tmux session name
@@ -135,9 +137,11 @@ def send_to_tmux(project: str, message: str) -> bool:
         if not text:
             return True
 
-        # Type the message first, then explicitly press Return.
-        pane.send_keys(text, enter=False)
-        pane.enter()
+        # Type the message literally, wait briefly for the input box to catch
+        # up, then send a raw carriage return as the Enter/Return key.
+        pane.send_keys(text, literal=True, enter=False)
+        time.sleep(0.05)
+        pane.send_keys("\r", literal=True, enter=False)
         return True
 
     except Exception as e:
