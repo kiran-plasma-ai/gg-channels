@@ -847,6 +847,10 @@ _MAX_TYPING_DURATION = 120
 # A dead session is unlikely to come back within seconds, so check rarely
 # to keep logs quiet and reduce tmux/libtmux load.
 _DEAD_SESSION_RECHECK_SECONDS = 300
+# Number of consecutive failed captures before declaring the session dead.
+# Prevents transient tmux errors (race conditions, momentary unavailability)
+# from triggering a scary "session is not running" warning.
+_DEAD_SESSION_CONFIRM_COUNT = 3
 
 # Minimum continuous idle time before diagnosing a slow/unresponsive agent.
 # This prevents false alarms when the agent briefly reports IDLE between steps
@@ -900,6 +904,9 @@ class ChatState:
     # True when the monitored tmux session is not running. Polls are skipped and
     # typing is suppressed until the user /switch-es to a running project.
     session_dead: bool = field(default=False)
+    # Number of consecutive poll cycles with a failed capture (None result).
+    # Session is only declared dead after _DEAD_SESSION_CONFIRM_COUNT failures.
+    dead_poll_count: int = 0
     # Last time we attempted recapture while session_dead (transient).
     last_dead_check: float | None = field(default=None)
     # Outgoing message queue: holds wire-extracted items until rate limit allows
@@ -1483,9 +1490,11 @@ class TelegramAdapter:
             # indicators and useless capture attempts when the agent crashes or
             # the session is stopped.
             if full_lines is None:
-                if not chat.session_dead:
+                chat.dead_poll_count += 1
+                if not chat.session_dead and chat.dead_poll_count >= _DEAD_SESSION_CONFIRM_COUNT:
                     logger.warning(
-                        f"Chat {chat_id}: tmux session {chat.project} not running, going idle"
+                        f"Chat {chat_id}: tmux session {chat.project} not running "
+                        f"({chat.dead_poll_count} consecutive failures), going idle"
                     )
                     chat.session_dead = True
                     chat.waiting_since = None
@@ -1506,9 +1515,10 @@ class TelegramAdapter:
                         logger.error(
                             f"Failed to notify chat {chat_id} about dead session: {e}"
                         )
-                else:
+                elif chat.session_dead:
                     _vdebug(
-                        f"Chat {chat_id}: session {chat.project} still dead, skipping poll"
+                        f"Chat {chat_id}: session {chat.project} still dead, "
+                        f"failures={chat.dead_poll_count}"
                     )
                 return
 
@@ -1517,7 +1527,10 @@ class TelegramAdapter:
                     f"Chat {chat_id}: session {chat.project} is back, resuming polling"
                 )
                 chat.session_dead = False
+                chat.dead_poll_count = 0
                 chat.last_dead_check = None
+            else:
+                chat.dead_poll_count = 0  # reset counter on healthy capture
 
             # Detect agent state for typing indicator and error handling.
             # Use our incremental wire tail reader for state detection. This avoids
@@ -2124,6 +2137,7 @@ class TelegramAdapter:
             await self.set_chat_project(chat_id, project)
             chat = self.get_chat(chat_id)
             chat.session_dead = False
+            chat.dead_poll_count = 0
             chat.last_dead_check = None
 
             if started:

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from ggchannels.core import AgentState
+from ggchannels.telegram.adapter import _DEAD_SESSION_CONFIRM_COUNT
 
 
 @pytest.fixture
@@ -1045,7 +1046,7 @@ class TestDeadSessionHandling:
 
     @pytest.mark.asyncio
     async def test_detects_dead_session_and_notifies_once(self, adapter_fixture):
-        """When capture_tmux returns None, the chat goes idle and notifies once."""
+        """Session is declared dead only after _DEAD_SESSION_CONFIRM_COUNT consecutive failures."""
         adapter, tmp_path = adapter_fixture
         chat = adapter.get_chat(123)
 
@@ -1059,6 +1060,11 @@ class TestDeadSessionHandling:
                 return_value=None,
             ),
         ):
+            # Need 3 consecutive failures to trigger dead detection
+            for _ in range(_DEAD_SESSION_CONFIRM_COUNT - 1):
+                await adapter._poll_chat(123)
+            assert chat.session_dead is False  # not yet
+
             await adapter._poll_chat(123)
 
         assert chat.session_dead is True
