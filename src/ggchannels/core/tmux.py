@@ -7,6 +7,7 @@ Deduplication is provided by gg_core.core.Deduplicator.
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from pathlib import Path
 
 import libtmux
@@ -25,8 +26,9 @@ __all__ = [
 ]
 
 
+@lru_cache(maxsize=1)
 def _get_server() -> libtmux.Server:
-    """Get tmux server instance."""
+    """Get cached tmux server instance."""
     return libtmux.Server()
 
 
@@ -52,7 +54,14 @@ def _get_agent_pane(project: str) -> libtmux.Pane | None:
     if not windows:
         return None
 
-    window = sorted(windows, key=lambda w: int(w.window_index or 0))[0]
+    window = sorted(
+        windows,
+        key=lambda w: (
+            int(w.window_index)
+            if w.window_index and w.window_index.isdigit()
+            else 0
+        ),
+    )[0]
     panes = list(window.panes)
     if not panes:
         return None
@@ -112,12 +121,10 @@ def send_to_tmux(project: str, message: str) -> bool:
     Sends to window 0 (the agent window) to ensure message
     reaches the agent even if user is on another window.
 
-    The text is sent as literal bytes so brackets/punctuation are not
-    interpreted as tmux key names. A literal carriage return (``\\r``) is
-    sent as the submit key, because tmux's ``send-keys Enter`` can be
-    mapped to a newline (Shift+Enter) in some terminal configurations.
-    A tiny delay between typing and submission gives prompt_toolkit-based
-    input boxes time to process the characters.
+    The text and the submit carriage return are sent in a single literal
+    ``send-keys`` call to guarantee ordering and avoid timing windows
+    that can cause prompt_toolkit-based input boxes to treat Enter as a
+    newline (Shift+Enter).
 
     Args:
         project: Tmux session name
