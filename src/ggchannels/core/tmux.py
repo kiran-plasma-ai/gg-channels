@@ -112,8 +112,14 @@ def send_to_tmux(project: str, message: str) -> bool:
     Sends to window 0 (the agent window) to ensure message
     reaches the agent even if user is on another window.
 
+    The message is sent as literal text followed by a separate Enter
+    keypress. Relying on libtmux's ``enter=True`` default can submit a
+    trailing newline as Shift+Enter in some terminal input systems
+    (e.g. kimi-cli), leaving the text in the input box instead of
+    sending it.
+
     Args:
-        project: Session name
+        project: Tmux session name
         message: Message to send
 
     Returns:
@@ -125,7 +131,14 @@ def send_to_tmux(project: str, message: str) -> bool:
             logger.error(f"Session/pane not found for {project}")
             return False
 
-        pane.send_keys(message)
+        text = message.rstrip("\r\n")
+        if not text:
+            return True
+
+        # Send literal text first, then press Enter separately. This avoids
+        # libtmux interpreting trailing newlines as part of the key sequence.
+        pane.send_keys(text, literal=True)
+        pane.send_keys("Enter")
         return True
 
     except Exception as e:

@@ -18,7 +18,9 @@ def test_agent_conf_uses_new_kimi() -> None:
 def test_sandbox_template_uses_new_kimi() -> None:
     """The sandbox template must use the new kimi-code CLI."""
     repo_root = Path(__file__).parent.parent.parent
-    template = repo_root / "systemd" / "user" / "gg@.service.d" / "sandbox.conf.template"
+    template = (
+        repo_root / "systemd" / "user" / "gg@.service.d" / "sandbox.conf.template"
+    )
     assert template.exists(), "sandbox template should exist"
     content = template.read_text()
     assert "kimi-cli" not in content, "sandbox template must not use old kimi-cli"

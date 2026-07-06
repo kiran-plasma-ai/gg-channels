@@ -537,7 +537,9 @@ class TestClearCommand:
         adapter.get_chat(789)
 
         with (
-            patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True) as mock_send,
+            patch(
+                "ggchannels.telegram.adapter.send_to_tmux", return_value=True
+            ) as mock_send,
             patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
             patch(
                 "ggchannels.telegram.adapter._find_kimi_wire_path",
@@ -623,7 +625,10 @@ class TestClearCommand:
 
         with (
             patch("ggchannels.telegram.adapter.send_to_tmux") as mock_send,
-            patch("ggchannels.telegram.adapter.validate_project", side_effect=real_validate),
+            patch(
+                "ggchannels.telegram.adapter.validate_project",
+                side_effect=real_validate,
+            ),
         ):
             update = MagicMock()
             update.effective_chat = MagicMock(id=792)

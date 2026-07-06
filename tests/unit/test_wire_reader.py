@@ -742,9 +742,7 @@ class TestWireTailReader:
             },
             {
                 "type": "turn.prompt",
-                "input": [
-                    {"type": "text", "text": "<system-reminder>\nSomething"}
-                ],
+                "input": [{"type": "text", "text": "<system-reminder>\nSomething"}],
                 "origin": {"kind": "user"},
             },
         ]

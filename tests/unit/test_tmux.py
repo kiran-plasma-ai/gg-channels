@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from libtmux.exc import ObjectDoesNotExist
 
-from ggchannels.core.tmux import capture_tmux
+from ggchannels.core.tmux import capture_tmux, send_to_tmux
 
 
 def test_capture_tmux_returns_none_when_session_missing():
@@ -51,3 +51,41 @@ def test_capture_tmux_logs_warning_for_unexpected_errors(caplog):
         assert capture_tmux("project", 100) is None
 
     assert any("tmux capture error" in record.message for record in caplog.records)
+
+
+def test_send_to_tmux_sends_literal_text_then_enter():
+    """Messages are typed literally and submitted with a separate Enter key."""
+    pane = MagicMock()
+
+    with patch(
+        "ggchannels.core.tmux._get_agent_pane",
+        return_value=pane,
+    ):
+        assert send_to_tmux("project", "hello world") is True
+
+    assert pane.send_keys.call_count == 2
+    pane.send_keys.assert_any_call("hello world", literal=True)
+    pane.send_keys.assert_any_call("Enter")
+
+
+def test_send_to_tmux_strips_trailing_newlines():
+    """Trailing newlines are stripped so they don't turn into Shift+Enter."""
+    pane = MagicMock()
+
+    with patch(
+        "ggchannels.core.tmux._get_agent_pane",
+        return_value=pane,
+    ):
+        assert send_to_tmux("project", "hello\n\r") is True
+
+    pane.send_keys.assert_any_call("hello", literal=True)
+    pane.send_keys.assert_any_call("Enter")
+
+
+def test_send_to_tmux_returns_false_when_session_missing():
+    """A missing session returns False so the caller can report it."""
+    with patch(
+        "ggchannels.core.tmux._get_agent_pane",
+        return_value=None,
+    ):
+        assert send_to_tmux("missing-project", "hello") is False
