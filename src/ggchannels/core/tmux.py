@@ -112,11 +112,11 @@ def send_to_tmux(project: str, message: str) -> bool:
     Sends to window 0 (the agent window) to ensure message
     reaches the agent even if user is on another window.
 
-    The message is sent as literal text followed by a separate Enter
-    keypress. Relying on libtmux's ``enter=True`` default can submit a
-    trailing newline as Shift+Enter in some terminal input systems
-    (e.g. kimi-cli), leaving the text in the input box instead of
-    sending it.
+    We send the text without implicit Enter, then press Enter separately.
+    Relying on libtmux's ``enter=True`` default left messages in the
+    kimi-cli input box (behaving like Shift+Enter) instead of submitting
+    them. Sending Enter via ``pane.enter()`` explicitly sends the Return
+    key that prompt_toolkit-based input boxes expect.
 
     Args:
         project: Tmux session name
@@ -135,10 +135,9 @@ def send_to_tmux(project: str, message: str) -> bool:
         if not text:
             return True
 
-        # Send literal text first, then press Enter separately. This avoids
-        # libtmux interpreting trailing newlines as part of the key sequence.
-        pane.send_keys(text, literal=True)
-        pane.send_keys("Enter")
+        # Type the message first, then explicitly press Return.
+        pane.send_keys(text, enter=False)
+        pane.enter()
         return True
 
     except Exception as e:
