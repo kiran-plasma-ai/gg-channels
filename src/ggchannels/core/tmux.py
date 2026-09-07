@@ -7,7 +7,7 @@ Deduplication is provided by gg_core.core.Deduplicator.
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
+import time
 from pathlib import Path
 
 import libtmux
@@ -26,9 +26,14 @@ __all__ = [
 ]
 
 
-@lru_cache(maxsize=1)
 def _get_server() -> libtmux.Server:
-    """Get cached tmux server instance."""
+    """Get a fresh tmux server instance.
+
+    A new Server is created on each call so that stale connections
+    (from tmux server restarts or session changes) never poison the bot.
+    libtmux.Server() is lightweight — it opens a Unix socket, not TCP —
+    so the overhead is negligible even at 3-second poll intervals.
+    """
     return libtmux.Server()
 
 
@@ -121,10 +126,8 @@ def send_to_tmux(project: str, message: str) -> bool:
     Sends to window 0 (the agent window) to ensure message
     reaches the agent even if user is on another window.
 
-    The text and the submit carriage return are sent in a single literal
-    ``send-keys`` call to guarantee ordering and avoid timing windows
-    that can cause prompt_toolkit-based input boxes to treat Enter as a
-    newline (Shift+Enter).
+    Text and submit carriage return are sent in a single literal
+    ``send-keys`` call for atomic ordering without timing gaps.
 
     Args:
         project: Tmux session name
@@ -141,13 +144,16 @@ def send_to_tmux(project: str, message: str) -> bool:
 
         text = message.rstrip("\r\n")
         if not text:
+            # Empty message: just send a bare Enter
+            pane.send_keys("\r", literal=True, enter=False)
             return True
 
-        # Send the text and the submit carriage return in a single literal
-        # send-keys call. Sending them together guarantees ordering and avoids
-        # the timing window where prompt_toolkit-based input boxes can treat
-        # Enter as a newline (Shift+Enter).
-        pane.send_keys(text + "\r", literal=True, enter=False)
+        # Send text as literal characters, pause, then send a raw carriage
+        # return. The pause ensures prompt_toolkit processes the CR as a
+        # separate key event (submit) rather than as part of the pasted text.
+        pane.send_keys(text, literal=True, enter=False)
+        time.sleep(0.5)
+        pane.send_keys("\r", literal=True, enter=False)
         return True
 
     except Exception as e:

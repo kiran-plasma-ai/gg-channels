@@ -54,29 +54,32 @@ def test_capture_tmux_logs_warning_for_unexpected_errors(caplog):
 
 
 def test_send_to_tmux_sends_literal_text_then_cr():
-    """Messages are typed literally and submitted with a raw carriage return."""
+    """Messages are typed literally and submitted with carriage return after delay."""
     pane = MagicMock()
 
-    with patch(
-        "ggchannels.core.tmux._get_agent_pane",
-        return_value=pane,
+    with (
+        patch("ggchannels.core.tmux._get_agent_pane", return_value=pane),
+        patch("ggchannels.core.tmux.time.sleep"),
     ):
         assert send_to_tmux("project", "hello world") is True
 
-    pane.send_keys.assert_called_once_with("hello world\r", literal=True, enter=False)
+    assert pane.send_keys.call_count == 2
+    pane.send_keys.assert_any_call("hello world", literal=True, enter=False)
+    pane.send_keys.assert_any_call("\r", literal=True, enter=False)
 
 
 def test_send_to_tmux_strips_trailing_newlines():
-    """Trailing newlines are stripped so they don't turn into Shift+Enter."""
+    """Trailing newlines are stripped before sending."""
     pane = MagicMock()
 
-    with patch(
-        "ggchannels.core.tmux._get_agent_pane",
-        return_value=pane,
+    with (
+        patch("ggchannels.core.tmux._get_agent_pane", return_value=pane),
+        patch("ggchannels.core.tmux.time.sleep"),
     ):
         assert send_to_tmux("project", "hello\n\r") is True
 
-    pane.send_keys.assert_called_once_with("hello\r", literal=True, enter=False)
+    pane.send_keys.assert_any_call("hello", literal=True, enter=False)
+    pane.send_keys.assert_any_call("\r", literal=True, enter=False)
 
 
 def test_send_to_tmux_returns_false_when_session_missing():
