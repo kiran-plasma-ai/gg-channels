@@ -77,7 +77,7 @@ def _vdebug(msg: str, *args: object, **kwargs: object) -> None:
     in normal operation but are useful when tracing a specific issue.
     """
     if _VERBOSE:
-        logger.debug(msg, *args, **kwargs)
+        logger.debug(msg, *args, **kwargs)  # type: ignore[arg-type]
 
 
 def _configure_logging() -> None:
@@ -607,7 +607,7 @@ def _find_kimi_wire_path_uncached(project: str) -> Path | None:
     """
     from gg_core.core.wire import find_kimi_wire_path as _core_find
 
-    return _core_find(project)
+    return _core_find(project)  # type: ignore[no-any-return]
 
 
 # Time-based cache for wire path lookups: (project) -> (path, timestamp)
@@ -676,7 +676,7 @@ def _get_question_option_label(
             return None
         options = questions[question_index].get("options", [])
         if 0 <= option_index < len(options):
-            return options[option_index].get("label", "")
+            return options[option_index].get("label", "")  # type: ignore[no-any-return]
     return None
 
 
@@ -1230,9 +1230,8 @@ class TelegramAdapter:
             # Ensure no stale webhook is active and drop old updates that may
             # have accumulated while the adapter was down.
             await self.bot.delete_webhook(drop_pending_updates=True)
-            await self.app.updater.start_polling(
-                drop_pending_updates=True  # type: ignore[union-attr]
-            )
+            assert self.app.updater is not None  # start() initializes the updater
+            await self.app.updater.start_polling(drop_pending_updates=True)
         except Conflict as e:
             logger.error("=" * 60)
             logger.error("TELEGRAM BOT CONFLICT ERROR")
