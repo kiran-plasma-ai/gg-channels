@@ -606,12 +606,23 @@ def _detect_wire_state(project: str) -> AgentState:
 def _find_kimi_wire_path_uncached(project: str) -> Path | None:
     """Find the active kimi-code wire.jsonl for a project.
 
-    Uses the same logic as gg-core's find_kimi_wire_path. Wire paths are
-    stable during a session but may change on restart.
+    kimi-code keys session dirs by the *working directory* the agent runs
+    in. That usually matches ``~/<project>``, but a tmux session may run in
+    a different tree (e.g. session ``darkside`` in
+    ``~/websites/darksideofmymind-11ty``). Try the project-name lookup
+    first; if it misses, resolve the live tmux pane cwd and retry with that
+    so wire-based extraction (not leaky tmux fallback) is used.
     """
     from gg_core.core.wire import find_kimi_wire_path as _core_find
 
-    return _core_find(project)  # type: ignore[no-any-return]
+    wire: Path | None = _core_find(project)
+    if wire is not None:
+        return wire
+
+    cwd = get_project_path(project)
+    if cwd is None:
+        return None
+    return _core_find(project, working_dir=str(cwd))  # type: ignore[no-any-return]
 
 
 # Time-based cache for wire path lookups: (project) -> (path, timestamp)
