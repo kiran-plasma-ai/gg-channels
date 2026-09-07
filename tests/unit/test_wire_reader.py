@@ -1115,6 +1115,95 @@ class TestWireTailStateReader:
         reader = WireTailReader(path)
         assert reader.read_pending_question() is None
 
+    def test_read_pending_question_answered_with_distinct_uuids(self) -> None:
+        """kimi-code uses different uuid and toolCallId for the same call.
+
+        The question event carries uuid=<question-uuid> and
+        toolCallId=call_00_...; its answer's tool.result references the
+        question via parentUuid. Regression: an answered question must not be
+        re-returned as pending after a restart just because the recorded
+        answer id (toolCallId) differs from the question's uuid.
+        """
+        events = [
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.call",
+                    "uuid": "b2dbc476-6d31-4c8d-bd66-d19fa700ff2c",
+                    "toolCallId": "call_00_f6QAHHvMFJinWYvIIUTN3300",
+                    "name": "AskUserQuestion",
+                    "args": {
+                        "questions": [
+                            {
+                                "question": "Should one pricing card be highlighted?",
+                                "options": [{"label": "No highlight"}],
+                            }
+                        ]
+                    },
+                },
+            },
+            {
+                "type": "context.append_loop_event",
+                "event": {
+                    "type": "tool.result",
+                    "parentUuid": "b2dbc476-6d31-4c8d-bd66-d19fa700ff2c",
+                    "toolCallId": "call_00_f6QAHHvMFJinWYvIIUTN3300",
+                    "result": {"output": "yes"},
+                },
+            },
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read_pending_question() is None
+
+    def test_pending_question_after_restart_not_resurrected(self) -> None:
+        """A fresh reader (simulating a bot restart) must not re-send an answered question.
+
+        Regression: before, the answered set only recorded toolCallId while the
+        pending check compared uuid, so every process restart re-delivered the
+        last answered question.
+        """
+        question_call = {
+            "type": "context.append_loop_event",
+            "event": {
+                "type": "tool.call",
+                "uuid": "9cca2e52-80b8-4e71-9550-b05cc5a0b054",
+                "toolCallId": "call_00_Kn1LW9CkeuQ2H63u2lmt4749",
+                "name": "AskUserQuestion",
+                "args": {
+                    "questions": [
+                        {
+                            "question": "Placement?",
+                            "options": [{"label": "Homepage strip"}],
+                        }
+                    ]
+                },
+            },
+        }
+        answer_result = {
+            "type": "context.append_loop_event",
+            "event": {
+                "type": "tool.result",
+                "parentUuid": "9cca2e52-80b8-4e71-9550-b05cc5a0b054",
+                "toolCallId": "call_00_Kn1LW9CkeuQ2H63u2lmt4749",
+                "result": {"output": "Homepage strip"},
+            },
+        }
+        # Stage 1: question delivered while still pending (no answer yet).
+        path = self._make_wire_file([question_call])
+        reader = WireTailReader(path)
+        q = reader.read_pending_question()
+        assert q is not None  # delivered to the user, awaiting their click
+
+        # Stage 2: the answer lands in the wire.
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(answer_result) + "\n")
+
+        # Simulated restart: a brand-new reader on the full file must NOT
+        # re-deliver the now-answered question.
+        fresh = WireTailReader(path)
+        assert fresh.read_pending_question() is None
+
     def test_optionless_question_returns_plain_text(self) -> None:
         """An AskUserQuestion with no options should still be sent as text."""
         events = [

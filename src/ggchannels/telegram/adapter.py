@@ -204,10 +204,14 @@ class WireTailReader:
             evt = event.get("event", {})
             evt_type = evt.get("type")
             if evt_type == "tool.result":
-                tool_call_id = evt.get("toolCallId") or evt.get("parentUuid")
-                if tool_call_id:
-                    self._answered_tool_call_ids.add(tool_call_id)
-                    self._tool_events.append(event)
+                # kimi-code emits distinct uuid and toolCallId for the same
+                # call (e.g. uuid=…-…, toolCallId=call_00_…); a question's
+                # uuid equals the result's parentUuid. Track both identifiers
+                # so an answered question is never re-sent after a restart.
+                for cid in (evt.get("toolCallId"), evt.get("parentUuid")):
+                    if cid:
+                        self._answered_tool_call_ids.add(cid)
+                self._tool_events.append(event)
             elif evt_type == "tool.call" and evt.get("name") == "AskUserQuestion":
                 self._tool_events.append(event)
 
@@ -700,6 +704,19 @@ def _filter_prompt_lines(lines: list[str]) -> list[str]:
             continue
         filtered.append(line)
     return filtered
+
+
+def _tail_since_last_input(lines: list[str]) -> list[str]:
+    """Return lines after the last kimi user-input marker (✨).
+
+    Quota errors buried in old tmux history (above the last ✨) are stale and
+    must not trigger notifications. A real quota failure appears in the
+    current turn — after the user's last input marker.
+    """
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].lstrip().startswith("✨"):
+            return lines[i + 1 :]
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1454,13 +1471,17 @@ class TelegramAdapter:
 
             # Quota / usage-limit detection. Only check while we are waiting for
             # a response; throttle to once every _QUOTA_CHECK_INTERVAL seconds.
+            # Scan only the current turn (after the last ✨ input marker) so
+            # stale quota text in tmux history can't cause false positives.
             if chat.waiting_since is not None and (
                 chat.last_quota_check is None
                 or now - chat.last_quota_check >= ChatState._QUOTA_CHECK_INTERVAL
             ):
                 chat.last_quota_check = now
                 quota_error = await loop.run_in_executor(
-                    None, detect_quota_error, full_lines or []
+                    None,
+                    detect_quota_error,
+                    _tail_since_last_input(full_lines or []),
                 )
                 if quota_error and not chat.quota_notified:
                     logger.warning(
