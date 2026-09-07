@@ -1208,6 +1208,7 @@ class TelegramAdapter:
         # Legacy alias: /connect does the same as /switch
         self.app.add_handler(CommandHandler("connect", self._handle_connect))
         self.app.add_handler(CommandHandler("clear", self._handle_clear))
+        self.app.add_handler(CommandHandler("model", self._handle_model))
         self.app.add_handler(CallbackQueryHandler(self._handle_callback_query))
         self.app.add_handler(
             MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_message)
@@ -1268,6 +1269,7 @@ class TelegramAdapter:
             BotCommand("diagnose", "Show what the bot sees"),
             BotCommand("files", "List or send files from project"),
             BotCommand("clear", "Clear the agent session context"),
+            BotCommand("model", "Switch AI model"),
             BotCommand("status", "Show bot status"),
             BotCommand("help", "Show available commands"),
         ]
@@ -2211,6 +2213,10 @@ class TelegramAdapter:
         chat = self.get_chat(chat_id)
 
         if not data.startswith("q:"):
+            # Check model switch callbacks before rejecting
+            if data.startswith("model:"):
+                await self._handle_model_callback(update, context, data)
+                return
             await query.answer("Unknown action")
             return
 
@@ -2313,6 +2319,71 @@ class TelegramAdapter:
             "\n".join(lines),
             parse_mode="Markdown",
         )
+
+    # ponytail: hardcoded model list. Add GG_TELEGRAM_MODELS env var if
+    # the set of supported models grows or needs to differ per deployment.
+    _MODELS: list[tuple[str, str, str]] = [
+        ("model:deepseek/deepseek-v4-pro", "DeepSeek V4 Pro", "🟢"),
+        ("model:deepseek/deepseek-v4-flash", "DeepSeek V4 Flash", "⚡"),
+        ("model:kimi-code/k3", "Kimi K3", "🔵"),
+    ]
+
+    async def _handle_model(self, update: Update, context: CallbackContext) -> None:
+        """Handle /model command — show model selection buttons."""
+        assert update.effective_chat is not None
+        assert update.message is not None
+
+        keyboard = []
+        for callback_data, label, icon in self._MODELS:
+            keyboard.append(
+                [InlineKeyboardButton(f"{icon} {label}", callback_data=callback_data)]
+            )
+
+        await update.message.reply_text(
+            "🤖 Choose a model:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+        )
+
+    async def _handle_model_callback(
+        self, update: Update, context: CallbackContext, data: str
+    ) -> bool:
+        """Handle model selection callback. Returns True if handled."""
+        if not data.startswith("model:"):
+            return False
+
+        assert update.callback_query is not None
+        assert update.effective_chat is not None
+        chat_id = update.effective_chat.id
+        chat = self.get_chat(chat_id)
+        model_id = data.removeprefix("model:")
+
+        # Find display name
+        label = model_id
+        for cb, lbl, _ in self._MODELS:
+            if cb == data:
+                label = lbl
+                break
+
+        # Send /model command, then a bare Enter to confirm any prompt.
+        loop = asyncio.get_running_loop()
+        success = await loop.run_in_executor(
+            None, send_to_tmux, chat.project, f"/model {model_id}"
+        )
+        if success:
+            await loop.run_in_executor(
+                None, send_to_tmux, chat.project, ""
+            )
+        if success:
+            await update.callback_query.edit_message_text(
+                f"✅ Switched to **{label}** for `{chat.project}`.",
+                parse_mode="Markdown",
+            )
+        else:
+            await update.callback_query.answer(
+                f"Failed to send to {chat.project}. Is the session running?",
+                show_alert=True,
+            )
+        return True
 
     async def _handle_status(self, update: Update, context: CallbackContext) -> None:
         """Handle /status command."""
