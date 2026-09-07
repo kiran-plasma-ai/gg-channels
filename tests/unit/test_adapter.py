@@ -1041,6 +1041,130 @@ class TestPollChatQueue:
         assert chat.outgoing_question is None
 
 
+class TestQuotaNotification:
+    """Quota-error detection: notify once while waiting, reset on new input."""
+
+    QUOTA_TEXT = "Error: [provider.auth_error] 403 You've reached your weekly (7-day) usage limit."
+
+    @pytest.fixture
+    def quota_chat(self, adapter_fixture):
+        """Adapter + chat waiting on an agent response."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time()
+        return adapter, chat
+
+    @pytest.mark.asyncio
+    async def test_notifies_once_when_quota_detected(self, quota_chat):
+        """A quota error in captured output is reported to the user once."""
+        adapter, chat = quota_chat
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[self.QUOTA_TEXT],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is True
+        assert adapter.bot.send_message.call_count >= 1
+        quota_calls = [
+            c
+            for c in adapter.bot.send_message.call_args_list
+            if "Quota limit" in c.kwargs["text"]
+        ]
+        assert quota_calls, "expected a quota-limit message"
+        assert "weekly" in quota_calls[0].kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_does_not_duplicate_quota_message(self, quota_chat):
+        """Once notified, the same quota error is not re-sent on later polls."""
+        adapter, chat = quota_chat
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[self.QUOTA_TEXT],
+            ),
+        ):
+            await adapter._poll_chat(123)
+            chat.last_quota_check = 0  # force recheck on next poll
+            await adapter._poll_chat(123)
+
+        quota_calls = [
+            c
+            for c in adapter.bot.send_message.call_args_list
+            if "Quota limit" in c.kwargs["text"]
+        ]
+        assert len(quota_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_quota_not_flagged_when_agent_idle_and_no_wait(self, adapter_fixture):
+        """Stale quota text without a pending message must not notify."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        # chat.waiting_since is None (no pending message)
+        adapter.bot.send_message.reset_mock()
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[self.QUOTA_TEXT],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is False
+        assert adapter.bot.send_message.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_new_user_message_resets_quota_flag(self, adapter_fixture):
+        """After the user sends a new message the quota flag resets."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.quota_notified = True  # simulate an earlier notification
+
+        update = MagicMock()
+        update.effective_chat = MagicMock(id=123)
+        update.message = MagicMock(text="hello again")
+        update.message.reply_text = AsyncMock()
+
+        context = MagicMock()
+        context.bot = MagicMock()
+        context.bot.send_chat_action = AsyncMock()
+
+        with patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True):
+            await adapter._handle_message(update, context)
+
+        assert chat.quota_notified is False
+        assert chat.last_quota_check is None
+
+
 class TestDeadSessionHandling:
     """Test detection and recovery when a monitored tmux session dies."""
 

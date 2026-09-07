@@ -1461,29 +1461,29 @@ class TelegramAdapter:
                 quota_error = await loop.run_in_executor(
                     None, detect_quota_error, full_lines or []
                 )
-                if quota_error:
-                    if not chat.quota_notified:
-                        logger.warning(
-                            f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
+                if quota_error and not chat.quota_notified:
+                    logger.warning(
+                        f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
+                    )
+                    chat.quota_notified = True
+                    try:
+                        await self.bot.send_message(
+                            chat_id=chat_id,
+                            text=(
+                                f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
+                                f"The agent reported:\n<pre>{html.escape(quota_error[:400])}</pre>"
+                            ),
+                            parse_mode="HTML",
                         )
-                        chat.quota_notified = True
-                        try:
-                            await self.bot.send_message(
-                                chat_id=chat_id,
-                                text=(
-                                    f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
-                                    f"The agent reported:\n<pre>{html.escape(quota_error[:400])}</pre>\n\n"
-                                    f"I will skip responses from this session until the quota clears."
-                                ),
-                                parse_mode="HTML",
-                            )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as e:
-                            logger.error(
-                                f"Failed to notify chat {chat_id} about quota error: {e}"
-                            )
-                    return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.error(
+                            f"Failed to notify chat {chat_id} about quota error: {e}"
+                        )
+                    # ponytail: stale quota in tmux history can trigger false
+                    # positives after a model switch.  Don't skip response
+                    # extraction — the user may have already resolved it.
 
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing
