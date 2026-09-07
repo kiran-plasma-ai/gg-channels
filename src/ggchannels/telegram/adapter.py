@@ -1312,7 +1312,7 @@ class TelegramAdapter:
 
             self._poll_count += 1
             now = time.time()
-            if now - self._last_heartbeat >= 3600:
+            if now - self._last_heartbeat >= 60:
                 self._last_heartbeat = now
                 logger.info(
                     f"Heartbeat: {self._poll_count} polls, "
@@ -1746,7 +1746,7 @@ class TelegramAdapter:
                             chat.last_message = now
                             chat.messages_sent += 1
                             _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
-                            logger.info(f"Sent text to chat {chat_id}: {text[:100]}")
+                            logger.debug(f"Sent text to chat {chat_id}: {text[:100]}")
                             # Clear waiting state when we get a response
                             chat.waiting_since = None
                             chat.waiting_idle_since = None
@@ -1790,7 +1790,7 @@ class TelegramAdapter:
                         _vdebug(
                             f"Sent question to chat {chat_id}: {chat.outgoing_question.text[:50]}"
                         )
-                        logger.info(
+                        logger.debug(
                             f"Sent question to chat {chat_id}: {chat.outgoing_question.text[:100]}"
                         )
                         # Clear waiting state when we send a question. The bot is now
