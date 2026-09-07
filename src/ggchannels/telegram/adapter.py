@@ -1493,7 +1493,10 @@ class TelegramAdapter:
             # the session is stopped.
             if full_lines is None:
                 chat.dead_poll_count += 1
-                if not chat.session_dead and chat.dead_poll_count >= _DEAD_SESSION_CONFIRM_COUNT:
+                if (
+                    not chat.session_dead
+                    and chat.dead_poll_count >= _DEAD_SESSION_CONFIRM_COUNT
+                ):
                     logger.warning(
                         f"Chat {chat_id}: tmux session {chat.project} not running "
                         f"({chat.dead_poll_count} consecutive failures), going idle"
@@ -2370,9 +2373,7 @@ class TelegramAdapter:
             None, send_to_tmux, chat.project, f"/model {model_id}"
         )
         if success:
-            await loop.run_in_executor(
-                None, send_to_tmux, chat.project, ""
-            )
+            await loop.run_in_executor(None, send_to_tmux, chat.project, "")
         if success:
             await update.callback_query.edit_message_text(
                 f"✅ Switched to **{label}** for `{chat.project}`.",
