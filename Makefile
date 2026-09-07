@@ -191,6 +191,14 @@ deploy: quality
 	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram --no-pager 2>/dev/null | head -8 || echo "telegram: not running"'
 	@$(GATEWAY_SSH) 'systemctl --user status gg-telegram-docent --no-pager 2>/dev/null | head -8 || echo "docent: not running"'
 	@echo ""
+	@echo "[10/10] Verifying deploy..."
+	@echo "  Checksum of deployed files:"
+	@$(GATEWAY_SSH) 'sha256sum $(GATEWAY_DIR)/systemd/user/*.service ~/.config/systemd/user/gg-*.service 2>/dev/null'
+	@echo "  Service health:"
+	@$(GATEWAY_SSH) 'systemctl --user is-active gg-telegram gg-telegram-docent gg-voice 2>/dev/null || true'
+	@echo "  Anomalies (last 5 min):"
+	@$(GATEWAY_SSH) 'journalctl --user --since "5 minutes ago" --no-pager 2>/dev/null | grep -iE "(error|failed|deprecated)" | grep -v "gg doctor" | tail -3 || echo "    ✓ none"'
+	@echo ""
 	@echo "=== gg-channels deploy complete ==="
 
 verify:
