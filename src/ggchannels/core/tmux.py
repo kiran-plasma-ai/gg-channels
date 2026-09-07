@@ -62,9 +62,7 @@ def _get_agent_pane(project: str) -> libtmux.Pane | None:
     window = sorted(
         windows,
         key=lambda w: (
-            int(w.window_index)
-            if w.window_index and w.window_index.isdigit()
-            else 0
+            int(w.window_index) if w.window_index and w.window_index.isdigit() else 0
         ),
     )[0]
     panes = list(window.panes)
