@@ -466,37 +466,28 @@ def _get_wire_reader(wire_path: Path) -> WireTailReader:
 
 
 # ---------------------------------------------------------------------------
-# Wire tail state reader — incremental state detection for kimi-code sessions
+# Wire file reader base — incremental position tracking for append-only wires
 # ---------------------------------------------------------------------------
 
 
-class WireTailStateReader:
-    """Incremental state detector for kimi-code wire.jsonl files.
+class _WireFileReader:
+    """Incremental reader over an append-only wire.jsonl.
 
-    wire.jsonl is append-only, so we can track file position and only read
-    new lines. This avoids re-reading the entire growing file every poll
-    just to detect whether the agent is WORKING or IDLE.
-
-    The reader maintains a sliding window of the last 100 events and tracks
-    open steps (step.begin without matching step.end). If any step is open,
-    the agent is considered WORKING.
+    Tracks the file byte offset so each poll only reads new lines. Detects
+    file replacement/truncation and resets position accordingly. Subclasses
+    provide the interpretation of the events.
     """
-
-    # Number of recent events to keep for state detection
-    _WINDOW_SIZE = 100
 
     def __init__(self, wire_path: Path) -> None:
         self.wire_path = wire_path
         self._position = 0
         self._inode: int | None = None
         self._size = 0
-        self._recent_events: deque[dict] = deque(maxlen=self._WINDOW_SIZE)
         self._reset()
 
     def _reset(self) -> None:
         """Reset state when file is truncated or replaced."""
         self._position = 0
-        self._recent_events.clear()
         try:
             stat = self.wire_path.stat()
             self._inode = stat.st_ino
@@ -543,6 +534,111 @@ class WireTailStateReader:
         except OSError:
             pass
         return new_events
+
+
+# ---------------------------------------------------------------------------
+# Wire quota reader — structured quota-failure detection for kimi-code sessions
+# ---------------------------------------------------------------------------
+
+# Quota failure text is matched against kimi-code's structured turn.ended
+# error (code + message). Reuse the same phrasing patterns gg-core uses, but
+# only a *failed* turn.ended with a quota error triggers a notification.
+_WIRE_QUOTA_CODES = (
+    "provider.auth_error",
+    "provider.api_error",
+    "provider.rate_limit_error",
+)
+
+
+def _wire_error_is_quota(err: dict) -> bool:
+    """Return True when a turn.ended error object is a quota/usage failure."""
+    code = str(err.get("code") or "")
+    if code not in _WIRE_QUOTA_CODES:
+        # Generic 403 without a known quota code is not actionable — provider
+        # auth failures (bad key, disabled account) are not quota.
+        return False
+    details = err.get("details") or {}
+    if details.get("statusCode") not in (403, "403"):
+        return False
+    message = str(err.get("message") or "")
+    return any(
+        kw in message.lower()
+        for kw in ("usage limit", "quota", "rate limit", "billing")
+    )
+
+
+class WireQuotaReader(_WireFileReader):
+    """Incremental reader that reports fresh quota-failed turns.
+
+    kimi-code records each finished turn as a ``turn.ended`` event carrying a
+    ``reason`` ("completed" | "failed") and, on failure, an ``error`` object.
+    A model switch completes successfully and produces *no* failure event, so
+    only genuine quota failures surface here — unlike scanning tmux history,
+    which keeps stale quota text alive forever.
+    """
+
+    def read_new_quota_failure(self, after_ms: float | None = None) -> str | None:
+        """Return a quota error message if a *new* failed turn hit quota.
+
+        Args:
+            after_ms: Only consider turn.ended events newer than this epoch ms
+                timestamp (when the user's pending message was sent). Stale
+                failures from earlier turns are ignored.
+
+        Returns:
+            Human-readable quota message, or None.
+        """
+        for event in self._read_new_events():
+            if event.get("type") != "turn.ended":
+                continue
+            if event.get("reason") != "failed":
+                continue
+            if after_ms is not None:
+                t = event.get("time") or 0
+                if not isinstance(t, (int, float)) or t < after_ms:
+                    continue
+            err = event.get("error") or {}
+            if not _wire_error_is_quota(err):
+                continue
+            message = str(err.get("message") or "").strip()
+            return message or "Provider quota error"
+        return None
+
+
+# Per-wire-path quota readers
+_wire_quota_readers: dict[str, WireQuotaReader] = {}
+
+
+def _get_wire_quota_reader(wire_path: Path) -> WireQuotaReader:
+    key = str(wire_path)
+    if key not in _wire_quota_readers:
+        _wire_quota_readers[key] = WireQuotaReader(wire_path)
+    return _wire_quota_readers[key]
+
+
+class WireTailStateReader(_WireFileReader):
+    """Incremental state detector for kimi-code wire.jsonl files.
+
+    wire.jsonl is append-only, so we can track file position and only read
+    new lines. This avoids re-reading the entire growing file every poll
+    just to detect whether the agent is WORKING or IDLE.
+
+    The reader maintains a sliding window of the last 100 events and tracks
+    open steps (step.begin without matching step.end). If any step is open,
+    the agent is considered WORKING.
+    """
+
+    # Number of recent events to keep for state detection
+    _WINDOW_SIZE = 100
+
+    def __init__(self, wire_path: Path) -> None:
+        self._recent_events: deque[dict] = deque(maxlen=self._WINDOW_SIZE)
+        super().__init__(wire_path)
+
+    def _reset(self) -> None:
+        """Reset state when file is truncated or replaced."""
+        self._recent_events.clear()
+        super()._reset()
 
     def is_working(self) -> bool:
         """Return True if the agent has any open step in recent events."""
@@ -1482,18 +1578,38 @@ class TelegramAdapter:
 
             # Quota / usage-limit detection. Only check while we are waiting for
             # a response; throttle to once every _QUOTA_CHECK_INTERVAL seconds.
-            # Scan only the current turn (after the last ✨ input marker) so
-            # stale quota text in tmux history can't cause false positives.
+            # For kimi sessions the wire is authoritative: a genuine quota
+            # failure appears as a fresh turn.ended with reason="failed" and a
+            # provider quota error — a model switch completes successfully and
+            # produces no such event. Only scan tmux text as a fallback for
+            # non-wire sessions, where stale history otherwise triggers false
+            # positives.
             if chat.waiting_since is not None and (
                 chat.last_quota_check is None
                 or now - chat.last_quota_check >= ChatState._QUOTA_CHECK_INTERVAL
             ):
                 chat.last_quota_check = now
-                quota_error = await loop.run_in_executor(
-                    None,
-                    detect_quota_error,
-                    _tail_since_last_input(full_lines or []),
-                )
+                try:
+                    quota_wire_path: Path | None = await loop.run_in_executor(
+                        None, _find_kimi_wire_path, chat.project
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    quota_wire_path = None
+
+                since_ms = chat.waiting_since * 1000.0
+
+                def _quota_error() -> str | None:
+                    if quota_wire_path is not None and quota_wire_path.exists():
+                        reader = _get_wire_quota_reader(quota_wire_path)
+                        return reader.read_new_quota_failure(after_ms=since_ms)
+                    # No wire file: fall back to tmux text (non-kimi sessions).
+                    return detect_quota_error(  # type: ignore[no-any-return]
+                        _tail_since_last_input(full_lines or [])
+                    )
+
+                quota_error = await loop.run_in_executor(None, _quota_error)
                 if quota_error and not chat.quota_notified:
                     logger.warning(
                         f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
@@ -1514,9 +1630,10 @@ class TelegramAdapter:
                         logger.error(
                             f"Failed to notify chat {chat_id} about quota error: {e}"
                         )
-                    # ponytail: stale quota in tmux history can trigger false
-                    # positives after a model switch.  Don't skip response
-                    # extraction — the user may have already resolved it.
+                    # ponytail: wire-based detection keys on fresh failed turns
+                    # only, so stale history or a model switch never triggers.
+                    # Don't skip response extraction — the user may have
+                    # already resolved it.
 
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing

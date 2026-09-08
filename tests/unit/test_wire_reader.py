@@ -8,6 +8,7 @@ from pathlib import Path
 
 import ggchannels.telegram.adapter
 from ggchannels.telegram.adapter import (
+    WireQuotaReader,
     WireTailReader,
     WireTailStateReader,
     _detect_wire_state,
@@ -1366,3 +1367,125 @@ class TestWireTailStateReader:
         parts = question.reply_markup.inline_keyboard[0][0].callback_data.split(":")
         _get_question_option_label(path, parts[1], int(parts[2]), int(parts[3]))
         assert cached._position == position_before
+
+
+def _turn_ended(
+    reason: str, *, code: str = "", message: str = "", time_ms: int = 0
+) -> dict:
+    """Build a turn.ended wire event."""
+    ev: dict = {"type": "turn.ended", "agentId": "main", "reason": reason}
+    if time_ms:
+        ev["time"] = time_ms
+    if code or message:
+        err: dict = {"code": code, "message": message}
+        if code:
+            err["details"] = {"statusCode": 403, "requestId": None}
+        ev["error"] = err
+    return ev
+
+
+class TestWireQuotaReader:
+    """WireQuotaReader reports only fresh, real quota failures."""
+
+    def _make_wire_file(self, events: list[dict]) -> Path:
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with open(fd, "w") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        return Path(path)
+
+    def test_detects_quota_failed_turn(self) -> None:
+        """A failed turn with a provider quota error is reported."""
+        after = 1_000_000_000_000
+        events = [
+            _turn_ended(
+                "failed",
+                code="provider.auth_error",
+                message="403 You've reached your weekly (7-day) usage limit. "
+                "Your quota will reset when the current 7-day window ends.",
+                time_ms=after + 5000,
+            )
+        ]
+        path = self._make_wire_file(events)
+        reader = WireQuotaReader(path)
+        err = reader.read_new_quota_failure(after_ms=after)
+        assert err is not None
+        assert "usage limit" in err
+
+    def test_completed_turn_not_reported(self) -> None:
+        """A completed turn (e.g. after a model switch) is not a quota failure."""
+        after = 1_000_000_000_000
+        events = [
+            _turn_ended("completed", time_ms=after + 5000),
+        ]
+        path = self._make_wire_file(events)
+        reader = WireQuotaReader(path)
+        assert reader.read_new_quota_failure(after_ms=after) is None
+
+    def test_stale_failure_ignored(self) -> None:
+        """Failures older than the pending message are not re-reported."""
+        after = 1_000_000_000_000
+        events = [
+            _turn_ended(
+                "failed",
+                code="provider.auth_error",
+                message="403 You've reached your weekly usage limit.",
+                time_ms=after - 60000,
+            )
+        ]
+        path = self._make_wire_file(events)
+        reader = WireQuotaReader(path)
+        assert reader.read_new_quota_failure(after_ms=after) is None
+
+    def test_non_quota_failure_ignored(self) -> None:
+        """A failed turn without a provider quota code is not reported."""
+        after = 1_000_000_000_000
+        events = [
+            _turn_ended(
+                "failed",
+                code="provider.api_error",
+                message="Connection reset by peer",
+                time_ms=after + 5000,
+            )
+        ]
+        path = self._make_wire_file(events)
+        reader = WireQuotaReader(path)
+        assert reader.read_new_quota_failure(after_ms=after) is None
+
+    def test_reports_only_new_events(self) -> None:
+        """Once consumed, the same failure is not reported a second time."""
+        after = 1_000_000_000_000
+        events = [
+            _turn_ended(
+                "failed",
+                code="provider.auth_error",
+                message="403 You've reached your weekly usage limit.",
+                time_ms=after + 5000,
+            )
+        ]
+        path = self._make_wire_file(events)
+        reader = WireQuotaReader(path)
+        assert reader.read_new_quota_failure(after_ms=after) is not None
+        assert reader.read_new_quota_failure(after_ms=after) is None
+
+    def test_failure_appended_after_read_is_seen(self) -> None:
+        """A quota failure landing after the previous check is detected."""
+        after = 1_000_000_000_000
+        path = self._make_wire_file([_turn_ended("completed", time_ms=after + 1000)])
+        reader = WireQuotaReader(path)
+        assert reader.read_new_quota_failure(after_ms=after) is None
+
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    _turn_ended(
+                        "failed",
+                        code="provider.auth_error",
+                        message="403 usage limit reached",
+                        time_ms=after + 9000,
+                    )
+                )
+                + "\n"
+            )
+        err = reader.read_new_quota_failure(after_ms=after)
+        assert err is not None

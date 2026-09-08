@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1135,6 +1136,139 @@ class TestQuotaNotification:
             patch(
                 "ggchannels.telegram.adapter.capture_tmux",
                 return_value=[self.QUOTA_TEXT],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is False
+        assert adapter.bot.send_message.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_wire_failed_turn_notifies(self, quota_chat, tmp_path):
+        """A fresh wire turn.ended with a quota failure notifies the user."""
+        adapter, chat = quota_chat
+        wire = tmp_path / "wire.jsonl"
+        after = int(time.time() * 1000)
+        wire.write_text(
+            json.dumps(
+                {
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "time": after + 5000,
+                    "error": {
+                        "code": "provider.auth_error",
+                        "message": "403 You've reached your weekly (7-day) usage limit. "
+                        "Your quota will reset when the current 7-day window ends.",
+                        "details": {"statusCode": 403},
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is True
+        quota_calls = [
+            c
+            for c in adapter.bot.send_message.call_args_list
+            if "Quota limit" in c.kwargs["text"]
+        ]
+        assert quota_calls, "expected a quota-limit message"
+        assert "weekly" in quota_calls[0].kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_wire_completed_turn_no_notification(self, quota_chat, tmp_path):
+        """A completed wire turn (model switch) must not notify quota."""
+        adapter, chat = quota_chat
+        wire = tmp_path / "wire.jsonl"
+        after = int(time.time() * 1000)
+        wire.write_text(
+            json.dumps(
+                {"type": "turn.ended", "reason": "completed", "time": after + 5000}
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is False
+        assert adapter.bot.send_message.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_wire_stale_failure_no_notification(self, quota_chat, tmp_path):
+        """An old wire failure before the pending message must not notify."""
+        adapter, chat = quota_chat
+        wire = tmp_path / "wire.jsonl"
+        before = int(chat.waiting_since * 1000) - 60000  # older than the message
+        wire.write_text(
+            json.dumps(
+                {
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "time": before,
+                    "error": {
+                        "code": "provider.auth_error",
+                        "message": "403 You've reached your weekly usage limit.",
+                        "details": {"statusCode": 403},
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
             ),
         ):
             await adapter._poll_chat(123)
