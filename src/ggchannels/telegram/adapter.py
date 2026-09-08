@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import tempfile
+import threading
 import time
 from collections import deque
 from contextlib import suppress
@@ -483,6 +484,11 @@ class _WireFileReader:
         self._position = 0
         self._inode: int | None = None
         self._size = 0
+        # Readers are cached per wire path and may be polled from multiple
+        # executor threads when several chats share one session. Serialize
+        # position bookkeeping so concurrent polls cannot double-read or skip
+        # events.
+        self._lock = threading.RLock()
         self._reset()
 
     def _reset(self) -> None:
@@ -509,31 +515,32 @@ class _WireFileReader:
 
     def _read_new_events(self) -> list[dict]:
         """Read only new lines from the wire file since last read."""
-        if self._file_changed():
-            self._reset()
+        with self._lock:
+            if self._file_changed():
+                self._reset()
 
-        new_events: list[dict] = []
-        try:
-            with open(self.wire_path, encoding="utf-8") as f:
-                f.seek(self._position)
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
+            new_events: list[dict] = []
+            try:
+                with open(self.wire_path, encoding="utf-8") as f:
+                    f.seek(self._position)
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            new_events.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+                    self._position = f.tell()
                     try:
-                        new_events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-                self._position = f.tell()
-                try:
-                    stat = self.wire_path.stat()
-                    self._size = stat.st_size
-                    self._inode = stat.st_ino
-                except OSError:
-                    pass
-        except OSError:
-            pass
-        return new_events
+                        stat = self.wire_path.stat()
+                        self._size = stat.st_size
+                        self._inode = stat.st_ino
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            return new_events
 
 
 # ---------------------------------------------------------------------------
@@ -541,8 +548,11 @@ class _WireFileReader:
 # ---------------------------------------------------------------------------
 
 # Quota failure text is matched against kimi-code's structured turn.ended
-# error (code + message). Reuse the same phrasing patterns gg-core uses, but
-# only a *failed* turn.ended with a quota error triggers a notification.
+# error (code + message). A quota failure is identified by its provider error
+# code, HTTP 403, and quota keywords in the message — a model switch completes
+# successfully and carries no error at all. This classifier intentionally
+# mirrors gg-core's detect_quota_error phrasing, but operates on the
+# structured error object rather than tmux text.
 _WIRE_QUOTA_CODES = (
     "provider.auth_error",
     "provider.api_error",
@@ -561,10 +571,20 @@ def _wire_error_is_quota(err: dict) -> bool:
     if details.get("statusCode") not in (403, "403"):
         return False
     message = str(err.get("message") or "")
-    return any(
+    is_quota = any(
         kw in message.lower()
         for kw in ("usage limit", "quota", "rate limit", "billing")
     )
+    if not is_quota:
+        # A provider 403 failure that is not a quota message (bad key, disabled
+        # account, or a reworded quota error) — log at debug so a kimi-code
+        # message-format change is visible without notifying the user.
+        logger.debug(
+            "wire provider 403 failed turn without quota wording: code=%s message=%r",
+            code,
+            message[:200],
+        )
+    return is_quota
 
 
 class WireQuotaReader(_WireFileReader):
@@ -588,20 +608,21 @@ class WireQuotaReader(_WireFileReader):
         Returns:
             Human-readable quota message, or None.
         """
-        for event in self._read_new_events():
-            if event.get("type") != "turn.ended":
-                continue
-            if event.get("reason") != "failed":
-                continue
-            if after_ms is not None:
-                t = event.get("time") or 0
-                if not isinstance(t, (int, float)) or t < after_ms:
+        with self._lock:
+            for event in self._read_new_events():
+                if event.get("type") != "turn.ended":
                     continue
-            err = event.get("error") or {}
-            if not _wire_error_is_quota(err):
-                continue
-            message = str(err.get("message") or "").strip()
-            return message or "Provider quota error"
+                if event.get("reason") != "failed":
+                    continue
+                if after_ms is not None:
+                    t = event.get("time") or 0
+                    if not isinstance(t, (int, float)) or t < after_ms:
+                        continue
+                err = event.get("error") or {}
+                if not _wire_error_is_quota(err):
+                    continue
+                message = str(err.get("message") or "").strip()
+                return message or "Provider quota error"
         return None
 
 
@@ -614,6 +635,28 @@ def _get_wire_quota_reader(wire_path: Path) -> WireQuotaReader:
     if key not in _wire_quota_readers:
         _wire_quota_readers[key] = WireQuotaReader(wire_path)
     return _wire_quota_readers[key]
+
+
+def _detect_quota_error_for(
+    project: str,
+    since_ms: float | None,
+    full_lines: list[str] | None,
+) -> str | None:
+    """Detect a fresh quota error for a project.
+
+    For kimi sessions the wire is authoritative: a fresh failed turn with a
+    provider quota error is reported. Falls back to the current-turn tmux
+    text scan for non-wire (non-kimi) sessions.
+    """
+    try:
+        wire_path = _find_kimi_wire_path(project)
+    except Exception:
+        wire_path = None
+    if wire_path is not None and wire_path.exists():
+        reader = _get_wire_quota_reader(wire_path)
+        return reader.read_new_quota_failure(after_ms=since_ms)
+    # No wire file: fall back to tmux text (non-kimi sessions).
+    return detect_quota_error(_tail_since_last_input(full_lines or []))  # type: ignore[no-any-return]
 
 
 class WireTailStateReader(_WireFileReader):
@@ -1041,6 +1084,10 @@ class ChatState:
     # True after we notify the user about a provider quota error. Reset when the
     # error disappears so we can notify again if it recurs later.
     quota_notified: bool = field(default=False)
+    # Transient: holds a quota error whose Telegram notification has not been
+    # sent yet (send failed). Retried on the next quota check; cleared once the
+    # message goes out or when a new user message arrives.
+    pending_quota_error: str | None = field(default=None)
     # Transient: throttle quota checks while waiting for a response.
     _QUOTA_CHECK_INTERVAL = 10.0
     last_quota_check: float | None = field(default=None)
@@ -1584,37 +1631,31 @@ class TelegramAdapter:
             # produces no such event. Only scan tmux text as a fallback for
             # non-wire sessions, where stale history otherwise triggers false
             # positives.
+            #
+            # quota_notified is set only after the Telegram message is sent; a
+            # failed send leaves the error in pending_quota_error for retry on
+            # the next check (the wire reader consumes the event on first read,
+            # so re-detection alone would lose the alert).
             if chat.waiting_since is not None and (
                 chat.last_quota_check is None
                 or now - chat.last_quota_check >= ChatState._QUOTA_CHECK_INTERVAL
             ):
                 chat.last_quota_check = now
-                try:
-                    quota_wire_path: Path | None = await loop.run_in_executor(
-                        None, _find_kimi_wire_path, chat.project
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    quota_wire_path = None
-
-                since_ms = chat.waiting_since * 1000.0
-
-                def _quota_error() -> str | None:
-                    if quota_wire_path is not None and quota_wire_path.exists():
-                        reader = _get_wire_quota_reader(quota_wire_path)
-                        return reader.read_new_quota_failure(after_ms=since_ms)
-                    # No wire file: fall back to tmux text (non-kimi sessions).
-                    return detect_quota_error(  # type: ignore[no-any-return]
-                        _tail_since_last_input(full_lines or [])
+                quota_error: str | None = chat.pending_quota_error
+                if quota_error is None:
+                    since_ms = chat.waiting_since * 1000.0
+                    quota_error = await asyncio.to_thread(
+                        _detect_quota_error_for,
+                        chat.project,
+                        since_ms,
+                        full_lines,
                     )
 
-                quota_error = await loop.run_in_executor(None, _quota_error)
                 if quota_error and not chat.quota_notified:
                     logger.warning(
                         f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
                     )
-                    chat.quota_notified = True
+                    chat.pending_quota_error = quota_error
                     try:
                         await self.bot.send_message(
                             chat_id=chat_id,
@@ -1630,6 +1671,9 @@ class TelegramAdapter:
                         logger.error(
                             f"Failed to notify chat {chat_id} about quota error: {e}"
                         )
+                    else:
+                        chat.quota_notified = True
+                        chat.pending_quota_error = None
                     # ponytail: wire-based detection keys on fresh failed turns
                     # only, so stale history or a model switch never triggers.
                     # Don't skip response extraction — the user may have
@@ -2436,6 +2480,7 @@ class TelegramAdapter:
         chat.waiting_idle_since = None
         chat.typing_start = None
         chat.quota_notified = False
+        chat.pending_quota_error = None
         chat.last_quota_check = None
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
@@ -3060,6 +3105,7 @@ class TelegramAdapter:
                 chat.last_typing = time.time()
                 chat.typing_start = time.time()
                 chat.quota_notified = False
+                chat.pending_quota_error = None
                 chat.last_quota_check = None
                 chat.typing_timeout_hit = False
                 self._save_chats()
@@ -3079,6 +3125,7 @@ class TelegramAdapter:
                         chat.last_typing = time.time()
                         chat.typing_start = time.time()
                         chat.quota_notified = False
+                        chat.pending_quota_error = None
                         chat.last_quota_check = None
                         chat.typing_timeout_hit = False
                         self._save_chats()

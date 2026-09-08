@@ -1277,6 +1277,149 @@ class TestQuotaNotification:
         assert adapter.bot.send_message.call_count == 0
 
     @pytest.mark.asyncio
+    async def test_wire_failure_retried_after_send_error(self, quota_chat, tmp_path):
+        """A failed Telegram send keeps the alert pending for retry."""
+        adapter, chat = quota_chat
+        wire = tmp_path / "wire.jsonl"
+        after = int(time.time() * 1000)
+        wire.write_text(
+            json.dumps(
+                {
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "time": after + 5000,
+                    "error": {
+                        "code": "provider.auth_error",
+                        "message": "403 You've reached your weekly usage limit.",
+                        "details": {"statusCode": 403},
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
+            ),
+        ):
+            # First poll: send fails.
+            adapter.bot.send_message.side_effect = TimeoutError("boom")
+            await adapter._poll_chat(123)
+            assert chat.quota_notified is False  # not marked sent
+            assert chat.pending_quota_error is not None  # kept for retry
+
+            # Second poll: send succeeds, pending cleared, no re-detection
+            # needed because the error was already consumed.
+            adapter.bot.send_message.side_effect = None
+            chat.last_quota_check = 0  # force recheck
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is True
+        assert chat.pending_quota_error is None
+        quota_calls = [
+            c
+            for c in adapter.bot.send_message.call_args_list
+            if "Quota limit" in c.kwargs["text"]
+        ]
+        # Attempt 1 raised (recorded but failed); attempt 2 succeeded.
+        assert len(quota_calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_wire_failure_notifies_again_after_new_message(
+        self, quota_chat, tmp_path
+    ):
+        """After the user sends a new message, a fresh failure notifies again."""
+        adapter, chat = quota_chat
+        wire = tmp_path / "wire.jsonl"
+        after = int(time.time() * 1000)
+        wire.write_text(
+            json.dumps(
+                {
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "time": after + 5000,
+                    "error": {
+                        "code": "provider.auth_error",
+                        "message": "403 You've reached your weekly usage limit.",
+                        "details": {"statusCode": 403},
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
+            ),
+        ):
+            await adapter._poll_chat(123)  # first failure notifies
+            assert chat.quota_notified is True
+
+            # New user message resets the flag and advances the wait window.
+            chat.quota_notified = False
+            chat.last_quota_check = None
+            chat.waiting_since = time.time()
+
+            # A second, newer failure lands in the wire.
+            newer = int(time.time() * 1000)
+            with open(wire, "a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "type": "turn.ended",
+                            "reason": "failed",
+                            "time": newer + 5000,
+                            "error": {
+                                "code": "provider.auth_error",
+                                "message": "403 usage limit reached again.",
+                                "details": {"statusCode": 403},
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+
+            chat.last_quota_check = 0
+            await adapter._poll_chat(123)
+
+        assert chat.quota_notified is True
+        quota_calls = [
+            c
+            for c in adapter.bot.send_message.call_args_list
+            if "Quota limit" in c.kwargs["text"]
+        ]
+        assert len(quota_calls) == 2
+        assert "again" in quota_calls[1].kwargs["text"]
+
+    @pytest.mark.asyncio
     async def test_new_user_message_resets_quota_flag(self, adapter_fixture):
         """After the user sends a new message the quota flag resets."""
         adapter, tmp_path = adapter_fixture
