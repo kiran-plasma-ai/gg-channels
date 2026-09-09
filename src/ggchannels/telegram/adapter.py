@@ -2079,9 +2079,12 @@ class TelegramAdapter:
             try:
                 logger.info(f"Sending file to chat {chat_id}: {file_path.name}")
                 data = await loop.run_in_executor(None, file_path.read_bytes)
+                # Pass the real filename so Telegram infers a proper content
+                # type (e.g. text/markdown) instead of application/octet-stream.
                 await self.bot.send_document(  # type: ignore[union-attr]
                     chat_id=chat_id,
                     document=data,
+                    filename=file_path.name,
                     caption=f"📎 {file_path.name}",
                 )
                 chat.mark_file_sent(file_key)

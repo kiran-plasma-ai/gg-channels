@@ -884,6 +884,64 @@ class TestFileUpload:
             assert "photo" in sent_msg.lower()
 
 
+class TestSendGeneratedFiles:
+    """Agent-created files sent to the chat must carry a real filename so
+    Telegram reports text/markdown etc. instead of application/octet-stream."""
+
+    @pytest.mark.asyncio
+    async def test_send_document_uses_real_filename(self, adapter_fixture, tmp_path):
+        """send_document is called with filename set (mimetype guessable)."""
+        adapter, _ = adapter_fixture
+        chat = adapter.get_chat(123)
+        src = tmp_path / "report.md"
+        src.write_text("# Report\n\ncontent\n", encoding="utf-8")
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter.get_project_path",
+                return_value=tmp_path,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.detect_created_files",
+                return_value=[src],
+            ),
+            patch("ggchannels.telegram.adapter.scan_file"),
+            patch.object(adapter.bot, "send_document", new=AsyncMock()) as mock_send,
+        ):
+            await adapter._send_files_if_any(123, chat, ["# Report"])
+
+        mock_send.assert_called_once()
+        kwargs = mock_send.call_args.kwargs
+        assert kwargs.get("filename") == "report.md"
+        assert b"# Report" in kwargs["document"]
+        assert chat.files_sent and "report.md" in str(list(chat.files_sent))
+
+    @pytest.mark.asyncio
+    async def test_duplicate_files_not_resent(self, adapter_fixture, tmp_path):
+        """A file already sent is skipped on subsequent polls."""
+        adapter, _ = adapter_fixture
+        chat = adapter.get_chat(123)
+        src = tmp_path / "note.txt"
+        src.write_text("hi", encoding="utf-8")
+        chat.mark_file_sent(str(src))
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter.get_project_path",
+                return_value=tmp_path,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.detect_created_files",
+                return_value=[src],
+            ),
+            patch("ggchannels.telegram.adapter.scan_file"),
+            patch.object(adapter.bot, "send_document", new=AsyncMock()) as mock_send,
+        ):
+            await adapter._send_files_if_any(123, chat, ["hi"])
+
+        mock_send.assert_not_called()
+
+
 class TestPollChatQueue:
     """Test that _poll_chat queues wire text/questions across rate-limited polls."""
 
