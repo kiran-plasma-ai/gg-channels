@@ -143,13 +143,14 @@ class WireTailReader:
         self._reset()
 
     def _reset(self) -> None:
-        """Reset state when file is truncated or replaced."""
+        """Reset state when file is truncated or replaced.
+
+        Keep dedup tracking (returned UUIDs/hashes and answered question IDs)
+        across rewrites so a compacted or rotated wire file does not cause old
+        messages/questions to be re-delivered to Telegram.
+        """
         self._position = 0
         self._events = []
-        self._last_returned_hash = None
-        self._returned_uuids.clear()
-        self._answered_tool_call_ids.clear()
-        self._tool_events = []
         try:
             stat = self.wire_path.stat()
             self._inode = stat.st_ino
@@ -320,12 +321,20 @@ class WireTailReader:
 
     @staticmethod
     def _is_real_user_message(event: dict) -> bool:
-        """Return True for real user messages, skip system-reminder pseudo-messages.
+        """Return True for real user messages, skip system pseudo-messages.
 
         Handles both the legacy context.append_message format and the newer
         turn.prompt format used by recent kimi-code versions.
+
+        System-injected messages (anything starting with ``<system``) are not
+        real user input and must not reset the response window. This covers
+        ``<system-reminder>`` hints and ``<system>Previous context has been
+        compacted...</system>`` compaction output.
         """
         event_type = event.get("type")
+
+        def _is_system_text(text: object) -> bool:
+            return str(text).lstrip().startswith("<system")
 
         if event_type == "turn.prompt":
             input_items = event.get("input", [])
@@ -333,7 +342,7 @@ class WireTailReader:
                 return False
             first = input_items[0]
             if isinstance(first, dict) and first.get("type") == "text":
-                return not str(first.get("text", "")).startswith("<system-reminder>")
+                return not _is_system_text(first.get("text", ""))
             return False
 
         if event_type != "context.append_message":
@@ -347,8 +356,7 @@ class WireTailReader:
         first_item = content[0]
         if not isinstance(first_item, dict):
             return False
-        text = first_item.get("text", "")
-        return not str(text).startswith("<system-reminder>")
+        return not _is_system_text(first_item.get("text", ""))
 
     def _find_last_real_user_idx(self) -> int:
         """Return index of the last real user message, or -1 if none."""

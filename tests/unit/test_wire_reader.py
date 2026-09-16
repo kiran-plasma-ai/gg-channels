@@ -752,6 +752,105 @@ class TestWireTailReader:
         result = reader.read()
         assert result == ["Real answer"]
 
+    def test_compaction_system_message_does_not_reset_window(self) -> None:
+        """Compaction output injected as a <system> user message is ignored."""
+        events = [
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "First answer"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system>Previous context has been compacted. Here is the compaction output:</system>",
+                        },
+                        {
+                            "type": "text",
+                            "text": "<current_focus>keep working</current_focus>",
+                        },
+                    ],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Second answer"}],
+                },
+            },
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        # The compaction pseudo-message is ignored, so the response window still
+        # starts from the real user message. Both assistant replies are returned;
+        # in normal polling the first one is already deduped.
+        assert reader.read() == ["First answer", "Second answer"]
+
+    def test_truncation_preserves_dedup(self) -> None:
+        """A rewritten wire file with already-seen content must not be re-sent."""
+        events = [
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+            {
+                "type": "context.append_message",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Original"}],
+                },
+            },
+        ]
+        path = self._make_wire_file(events)
+        reader = WireTailReader(path)
+        assert reader.read() == ["Original"]
+
+        # Simulate compaction/rotation: rewrite the same content from scratch.
+        with open(path, "w") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "hello"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+            f.write(
+                json.dumps(
+                    {
+                        "type": "context.append_message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Original"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+
+        assert reader.read() == []
+
 
 class TestWireTailStateReader:
     """Test WireTailStateReader incremental state detection."""
