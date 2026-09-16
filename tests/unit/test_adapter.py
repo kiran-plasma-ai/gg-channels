@@ -1499,6 +1499,128 @@ class TestQuotaNotification:
         assert chat.quota_notified is False
         assert chat.last_quota_check is None
 
+    @pytest.mark.asyncio
+    async def test_wire_timeout_notifies(self, quota_chat, tmp_path):
+        """A fresh wire turn.ended with a provider timeout notifies the user."""
+        adapter, chat = quota_chat
+        wire = tmp_path / "wire.jsonl"
+        after = int(time.time() * 1000)
+        wire.write_text(
+            json.dumps(
+                {
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "time": after + 5000,
+                    "error": {
+                        "code": "provider.api_error",
+                        "message": "Error: [provider.api_error] Error: We were unable to "
+                        "start processing your request within the 900-second timeout limit. "
+                        "Please try again later.",
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.timeout_notified is True
+        timeout_calls = [
+            c
+            for c in adapter.bot.send_message.call_args_list
+            if "Provider timeout" in c.kwargs["text"]
+        ]
+        assert timeout_calls, "expected a provider-timeout message"
+        assert "900-second" in timeout_calls[0].kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_wire_timeout_not_flagged_when_idle_and_no_wait(
+        self, adapter_fixture
+    ):
+        """Stale timeout text without a pending message must not notify."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        adapter.bot.send_message.reset_mock()
+
+        wire = tmp_path / "wire.jsonl"
+        wire.write_text(
+            json.dumps(
+                {
+                    "type": "turn.ended",
+                    "reason": "failed",
+                    "time": int(time.time() * 1000),
+                    "error": {
+                        "code": "provider.api_error",
+                        "message": "unable to start processing within the 900-second timeout limit",
+                    },
+                }
+            )
+            + "\n"
+        )
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=[],
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=[],
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        assert chat.timeout_notified is False
+        assert adapter.bot.send_message.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_new_user_message_resets_timeout_flag(self, adapter_fixture):
+        """After the user sends a new message the timeout flag resets."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.timeout_notified = True  # simulate an earlier notification
+
+        update = MagicMock()
+        update.effective_chat = MagicMock(id=123)
+        update.message = MagicMock(text="hello again")
+        update.message.reply_text = AsyncMock()
+
+        context = MagicMock()
+        context.bot = MagicMock()
+        context.bot.send_chat_action = AsyncMock()
+
+        with patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True):
+            await adapter._handle_message(update, context)
+
+        assert chat.timeout_notified is False
+        assert chat.pending_timeout_error is None
+
 
 class TestDeadSessionHandling:
     """Test detection and recovery when a monitored tmux session dies."""

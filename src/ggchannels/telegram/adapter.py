@@ -559,6 +559,15 @@ _WIRE_QUOTA_CODES = (
     "provider.rate_limit_error",
 )
 
+# Provider-side timeout/processing-failure wording. These are *not* quota
+# failures; they need their own Telegram feedback so the user knows the request
+# stalled upstream rather than blaming the local session.
+_WIRE_TIMEOUT_KEYWORDS = (
+    "900-second",
+    "unable to start processing",
+    "timeout limit",
+)
+
 
 def _wire_error_is_quota(err: dict) -> bool:
     """Return True when a turn.ended error object is a quota/usage failure."""
@@ -587,18 +596,24 @@ def _wire_error_is_quota(err: dict) -> bool:
     return is_quota
 
 
+def _wire_error_is_timeout(err: dict) -> bool:
+    """Return True when a turn.ended error object is a provider timeout."""
+    message = str(err.get("message") or "").lower()
+    return any(kw in message for kw in _WIRE_TIMEOUT_KEYWORDS)
+
+
 class WireQuotaReader(_WireFileReader):
-    """Incremental reader that reports fresh quota-failed turns.
+    """Incremental reader that reports fresh provider-failed turns.
 
     kimi-code records each finished turn as a ``turn.ended`` event carrying a
     ``reason`` ("completed" | "failed") and, on failure, an ``error`` object.
     A model switch completes successfully and produces *no* failure event, so
-    only genuine quota failures surface here — unlike scanning tmux history,
+    only genuine provider failures surface here — unlike scanning tmux history,
     which keeps stale quota text alive forever.
     """
 
-    def read_new_quota_failure(self, after_ms: float | None = None) -> str | None:
-        """Return a quota error message if a *new* failed turn hit quota.
+    def read_new_failed_error(self, after_ms: float | None = None) -> dict | None:
+        """Return the error object of the latest *new* failed turn, if any.
 
         Args:
             after_ms: Only consider turn.ended events newer than this epoch ms
@@ -606,23 +621,41 @@ class WireQuotaReader(_WireFileReader):
                 failures from earlier turns are ignored.
 
         Returns:
-            Human-readable quota message, or None.
+            The provider error dict, or None.
         """
         with self._lock:
+            latest_error: dict | None = None
+            latest_time: int | float = 0
             for event in self._read_new_events():
                 if event.get("type") != "turn.ended":
                     continue
                 if event.get("reason") != "failed":
                     continue
-                if after_ms is not None:
-                    t = event.get("time") or 0
-                    if not isinstance(t, (int, float)) or t < after_ms:
-                        continue
-                err = event.get("error") or {}
-                if not _wire_error_is_quota(err):
+                t = event.get("time") or 0
+                if after_ms is not None and (
+                    not isinstance(t, (int, float)) or t < after_ms
+                ):
                     continue
-                message = str(err.get("message") or "").strip()
-                return message or "Provider quota error"
+                err = event.get("error") or {}
+                if t >= latest_time:
+                    latest_error = err
+                    latest_time = t
+            return latest_error
+
+    def read_new_quota_failure(self, after_ms: float | None = None) -> str | None:
+        """Return a quota error message if a *new* failed turn hit quota."""
+        err = self.read_new_failed_error(after_ms)
+        if err and _wire_error_is_quota(err):
+            return str(err.get("message") or "").strip() or "Provider quota error"
+        return None
+
+    def read_new_timeout_failure(self, after_ms: float | None = None) -> str | None:
+        """Return a timeout error message if a *new* failed turn timed out."""
+        err = self.read_new_failed_error(after_ms)
+        if err and _wire_error_is_timeout(err):
+            return (
+                str(err.get("message") or "").strip() or "Provider processing timeout"
+            )
         return None
 
 
@@ -637,16 +670,19 @@ def _get_wire_quota_reader(wire_path: Path) -> WireQuotaReader:
     return _wire_quota_readers[key]
 
 
-def _detect_quota_error_for(
+def _detect_provider_errors_for(
     project: str,
     since_ms: float | None,
     full_lines: list[str] | None,
-) -> str | None:
-    """Detect a fresh quota error for a project.
+) -> tuple[str | None, str | None]:
+    """Detect fresh provider errors for a project.
 
     For kimi sessions the wire is authoritative: a fresh failed turn with a
-    provider quota error is reported. Falls back to the current-turn tmux
-    text scan for non-wire (non-kimi) sessions.
+    provider quota or timeout error is reported. Falls back to the current-turn
+    tmux text scan for non-wire (non-kimi) sessions (quota only).
+
+    Returns:
+        (quota_error, timeout_error) — one or both may be None.
     """
     try:
         wire_path = _find_kimi_wire_path(project)
@@ -654,9 +690,21 @@ def _detect_quota_error_for(
         wire_path = None
     if wire_path is not None and wire_path.exists():
         reader = _get_wire_quota_reader(wire_path)
-        return reader.read_new_quota_failure(after_ms=since_ms)
+        err = reader.read_new_failed_error(after_ms=since_ms)
+        if err:
+            message = str(err.get("message") or "").strip()
+            if _wire_error_is_quota(err):
+                return message or "Provider quota error", None
+            if _wire_error_is_timeout(err):
+                return None, message or "Provider processing timeout"
+            logger.debug(
+                "unhandled provider failed turn: code=%s message=%r",
+                err.get("code"),
+                message[:200],
+            )
+        return None, None
     # No wire file: fall back to tmux text (non-kimi sessions).
-    return detect_quota_error(_tail_since_last_input(full_lines or []))  # type: ignore[no-any-return]
+    return detect_quota_error(_tail_since_last_input(full_lines or [])), None
 
 
 class WireTailStateReader(_WireFileReader):
@@ -1088,7 +1136,13 @@ class ChatState:
     # sent yet (send failed). Retried on the next quota check; cleared once the
     # message goes out or when a new user message arrives.
     pending_quota_error: str | None = field(default=None)
-    # Transient: throttle quota checks while waiting for a response.
+    # True after we notify the user about a provider timeout error. Reset on
+    # new user input so later timeouts can be reported again.
+    timeout_notified: bool = field(default=False)
+    # Transient: holds a timeout error whose Telegram notification has not been
+    # sent yet, retried on the next check.
+    pending_timeout_error: str | None = field(default=None)
+    # Transient: throttle provider-error checks while waiting for a response.
     _QUOTA_CHECK_INTERVAL = 10.0
     last_quota_check: float | None = field(default=None)
 
@@ -1107,6 +1161,7 @@ class ChatState:
             "errors_seen": self.errors_seen,
             "session_dead": self.session_dead,
             "quota_notified": self.quota_notified,
+            "timeout_notified": self.timeout_notified,
         }
 
     @classmethod
@@ -1120,6 +1175,7 @@ class ChatState:
             errors_seen=int(data.get("errors_seen", 0)),
             session_dead=bool(data.get("session_dead", False)),
             quota_notified=bool(data.get("quota_notified", False)),
+            timeout_notified=bool(data.get("timeout_notified", False)),
         )
 
 
@@ -1623,29 +1679,29 @@ class TelegramAdapter:
                 None, capture_tmux, chat.project, 1000
             )
 
-            # Quota / usage-limit detection. Only check while we are waiting for
-            # a response; throttle to once every _QUOTA_CHECK_INTERVAL seconds.
-            # For kimi sessions the wire is authoritative: a genuine quota
-            # failure appears as a fresh turn.ended with reason="failed" and a
-            # provider quota error — a model switch completes successfully and
-            # produces no such event. Only scan tmux text as a fallback for
-            # non-wire sessions, where stale history otherwise triggers false
-            # positives.
+            # Provider-error detection (quota / timeout). Only check while we
+            # are waiting for a response; throttle to once every
+            # _QUOTA_CHECK_INTERVAL seconds. For kimi sessions the wire is
+            # authoritative: a genuine failure appears as a fresh turn.ended
+            # with reason="failed". A model switch completes successfully and
+            # produces no such event, so false positives from stale history are
+            # avoided. Only scan tmux text as a fallback for non-wire sessions.
             #
-            # quota_notified is set only after the Telegram message is sent; a
-            # failed send leaves the error in pending_quota_error for retry on
-            # the next check (the wire reader consumes the event on first read,
-            # so re-detection alone would lose the alert).
+            # notified flags are set only after the Telegram message is sent; a
+            # failed send leaves the error in pending_* for retry on the next
+            # check (the wire reader consumes the event on first read, so
+            # re-detection alone would lose the alert).
             if chat.waiting_since is not None and (
                 chat.last_quota_check is None
                 or now - chat.last_quota_check >= ChatState._QUOTA_CHECK_INTERVAL
             ):
                 chat.last_quota_check = now
                 quota_error: str | None = chat.pending_quota_error
-                if quota_error is None:
+                timeout_error: str | None = chat.pending_timeout_error
+                if quota_error is None and timeout_error is None:
                     since_ms = chat.waiting_since * 1000.0
-                    quota_error = await asyncio.to_thread(
-                        _detect_quota_error_for,
+                    quota_error, timeout_error = await asyncio.to_thread(
+                        _detect_provider_errors_for,
                         chat.project,
                         since_ms,
                         full_lines,
@@ -1655,29 +1711,27 @@ class TelegramAdapter:
                     logger.warning(
                         f"Chat {chat_id}: quota error detected in {chat.project}: {quota_error[:120]}"
                     )
-                    chat.pending_quota_error = quota_error
-                    try:
-                        await self.bot.send_message(
-                            chat_id=chat_id,
-                            text=(
-                                f"⚠️ <b>Quota limit</b> for <code>{chat.project}</code>\n\n"
-                                f"The agent reported:\n<pre>{html.escape(quota_error[:400])}</pre>"
-                            ),
-                            parse_mode="HTML",
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to notify chat {chat_id} about quota error: {e}"
-                        )
-                    else:
-                        chat.quota_notified = True
-                        chat.pending_quota_error = None
-                    # ponytail: wire-based detection keys on fresh failed turns
-                    # only, so stale history or a model switch never triggers.
-                    # Don't skip response extraction — the user may have
-                    # already resolved it.
+                    await self._notify_provider_error(
+                        chat_id,
+                        chat,
+                        "Quota limit",
+                        quota_error,
+                        "quota_notified",
+                        "pending_quota_error",
+                    )
+
+                if timeout_error and not chat.timeout_notified:
+                    logger.warning(
+                        f"Chat {chat_id}: timeout error detected in {chat.project}: {timeout_error[:120]}"
+                    )
+                    await self._notify_provider_error(
+                        chat_id,
+                        chat,
+                        "Provider timeout",
+                        timeout_error,
+                        "timeout_notified",
+                        "pending_timeout_error",
+                    )
 
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing
@@ -2163,6 +2217,35 @@ class TelegramAdapter:
             f"tmux attach -t {project}"
         )
 
+    async def _notify_provider_error(
+        self,
+        chat_id: int,
+        chat: ChatState,
+        title: str,
+        message: str,
+        notified_attr: str,
+        pending_attr: str,
+    ) -> None:
+        """Send a provider-error notice and update the corresponding flags."""
+        assert self.bot is not None
+        setattr(chat, pending_attr, message)
+        try:
+            await self.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"⚠️ <b>{title}</b> for <code>{chat.project}</code>\n\n"
+                    f"The agent reported:\n<pre>{html.escape(message[:400])}</pre>"
+                ),
+                parse_mode="HTML",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Failed to notify chat {chat_id} about {title}: {e}")
+        else:
+            setattr(chat, notified_attr, True)
+            setattr(chat, pending_attr, None)
+
     # ------------------------------------------------------------------
     # Handlers
     # ------------------------------------------------------------------
@@ -2484,6 +2567,8 @@ class TelegramAdapter:
         chat.typing_start = None
         chat.quota_notified = False
         chat.pending_quota_error = None
+        chat.timeout_notified = False
+        chat.pending_timeout_error = None
         chat.last_quota_check = None
 
     async def _handle_projects(self, update: Update, context: CallbackContext) -> None:
@@ -3109,6 +3194,8 @@ class TelegramAdapter:
                 chat.typing_start = time.time()
                 chat.quota_notified = False
                 chat.pending_quota_error = None
+                chat.timeout_notified = False
+                chat.pending_timeout_error = None
                 chat.last_quota_check = None
                 chat.typing_timeout_hit = False
                 self._save_chats()
@@ -3129,6 +3216,8 @@ class TelegramAdapter:
                         chat.typing_start = time.time()
                         chat.quota_notified = False
                         chat.pending_quota_error = None
+                        chat.timeout_notified = False
+                        chat.pending_timeout_error = None
                         chat.last_quota_check = None
                         chat.typing_timeout_hit = False
                         self._save_chats()
