@@ -1,6 +1,6 @@
 # Sandbox configuration for gg-docent
 # Restricts access to only the project directory for safety
-# Allows kimi access to its config in ~/.kimi, ~/.agents, ~/.kimi-code
+# Allows kimi access to its config in ~/.agents, ~/.kimi-code
 #
 # Requirements: bubblewrap (bwrap) must be installed
 #
@@ -12,7 +12,7 @@
 #   systemctl --user restart gg@gg-docent
 
 [Service]
-Environment="AGENT_CMD=bwrap \
+Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --ro-bind /usr /usr \
   --ro-bind /lib /lib \
   --ro-bind /lib64 /lib64 \
@@ -23,12 +23,11 @@ Environment="AGENT_CMD=bwrap \
   --dev /dev \
   --tmpfs /tmp \
   --bind %h/gg-docent %h/gg-docent \
-  --bind %h/.local %h/.local \
-  --bind %h/.kimi %h/.kimi \
-  --bind %h/.agents %h/.agents \
-  --bind %h/.kimi-code %h/.kimi-code \
+  --bind-try %h/.local %h/.local \
+  --bind-try %h/.agents %h/.agents \
+  --bind-try %h/.kimi-code %h/.kimi-code \
   --chdir %h/gg-docent \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.kimi-code/bin/kimi -C"
+  %h/.kimi-code/bin/kimi -C 2> >(/usr/bin/logger -t gg-bwrap-%i)'"

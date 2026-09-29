@@ -6,7 +6,7 @@
 # This sandbox restricts the AI agent to only access:
 # 1. Its project directory (~/PROJECTNAME)
 # 2. Required tools (~/.local for uv/python/pip)
-# 3. Agent configs (~/.kimi, ~/.agents, ~/.kimi-code)
+# 3. Agent configs (~/.agents, ~/.kimi-code)
 # 4. System files (read-only)
 #
 # Usage:
@@ -15,7 +15,7 @@
 #   3. systemctl --user restart gg@<project>
 
 [Service]
-Environment="AGENT_CMD=bwrap \
+Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --ro-bind /usr /usr \
   --ro-bind /lib /lib \
   --ro-bind /lib64 /lib64 \
@@ -26,12 +26,11 @@ Environment="AGENT_CMD=bwrap \
   --dev /dev \
   --tmpfs /tmp \
   --bind %h/%i %h/%i \
-  --bind %h/.local %h/.local \
-  --bind %h/.kimi %h/.kimi \
-  --bind %h/.agents %h/.agents \
-  --bind %h/.kimi-code %h/.kimi-code \
+  --bind-try %h/.local %h/.local \
+  --bind-try %h/.agents %h/.agents \
+  --bind-try %h/.kimi-code %h/.kimi-code \
   --chdir %h/%i \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.kimi-code/bin/kimi -C"
+  %h/.kimi-code/bin/kimi -C 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
