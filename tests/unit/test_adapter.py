@@ -2011,3 +2011,38 @@ class TestOmpTranscriptPolling:
         adapter.bot.send_message.assert_awaited_once()
         assert "kimi answer" in adapter.bot.send_message.call_args.kwargs["text"]
         assert chat.waiting_since is None
+
+
+class TestRestoredChatAgentRefresh:
+    """A chat restored from disk must not keep a stale agent."""
+
+    @pytest.mark.asyncio
+    async def test_agent_refreshed_on_first_poll(
+        self, adapter_fixture, monkeypatch
+    ):
+        adapter, _ = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.agent = "kimi"  # as stored on disk before the session changed
+        adapter._chats_needing_agent_refresh.add(123)
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter._resolve_agent_for", lambda p: "omp"
+        )
+
+        await adapter._poll_chat(123)
+
+        assert chat.agent == "omp"
+        assert 123 not in adapter._chats_needing_agent_refresh
+
+    @pytest.mark.asyncio
+    async def test_unchanged_agent_is_left_alone(self, adapter_fixture, monkeypatch):
+        adapter, _ = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.agent = "kimi"
+        adapter._chats_needing_agent_refresh.add(123)
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter._resolve_agent_for", lambda p: "kimi"
+        )
+
+        await adapter._poll_chat(123)
+
+        assert chat.agent == "kimi"

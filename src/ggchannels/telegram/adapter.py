@@ -2291,6 +2291,9 @@ class TelegramAdapter:
         # This prevents old wire/tmux content from being sent as "new" after
         # a restart (the in-memory dedup and wire reader caches are empty).
         self._chats_needing_dedup_seed: set[int] = set()
+        # Chats restored from disk carry the agent they had when the state was
+        # saved; refreshed once their session is reachable (see _poll_chat).
+        self._chats_needing_agent_refresh: set[int] = set()
 
         # Load persisted chat-project mappings from previous runs
         self._load_chats()
@@ -2341,6 +2344,7 @@ class TelegramAdapter:
                     chat = ChatState.from_dict(item)
                     self.chats[chat.chat_id] = chat
                     self._chats_needing_dedup_seed.add(chat.chat_id)
+                    self._chats_needing_agent_refresh.add(chat.chat_id)
                 except Exception as e:
                     logger.warning(f"Failed to load chat state item: {e}")
             if self.chats:
@@ -2851,6 +2855,29 @@ class TelegramAdapter:
                 chat.last_dead_check = None
             else:
                 chat.dead_poll_count = 0  # reset counter on healthy capture
+
+            # A restored chat may hold an agent that no longer matches its
+            # session (e.g. the default agent changed, or the session was
+            # restarted with another agent). Refresh it from live evidence now
+            # that the session is reachable, so /status, /model and the pane
+            # cleaner agree with what is actually running.
+            if chat_id in self._chats_needing_agent_refresh:
+                self._chats_needing_agent_refresh.discard(chat_id)
+                try:
+                    resolved = await loop.run_in_executor(
+                        None, _resolve_agent_for, chat.project
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    resolved = None
+                if resolved and resolved != chat.agent:
+                    logger.info(
+                        f"Chat {chat_id}: agent refreshed "
+                        f"{chat.agent} -> {resolved} for {chat.project}"
+                    )
+                    chat.agent = resolved
+                    self._save_chats()
 
             # Detect agent state for typing indicator and error handling.
             # Use our incremental transcript tail reader (kimi wire.jsonl or omp
