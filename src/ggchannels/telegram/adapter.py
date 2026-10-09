@@ -20,6 +20,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 # Note: SessionError, SessionExists, start_session, list_sessions
@@ -43,6 +44,7 @@ from telegram.ext import (
 )
 
 from ggchannels.core import (
+    DEFAULT_AGENT,
     AgentState,
     ScanError,
     SessionError,
@@ -56,12 +58,15 @@ from ggchannels.core import (
     format_for_telegram,
     get_dedup,
     get_project_path,
-    infer_agent,
     list_sessions,
+    recorded_agent,
     scan_file,
+    send_key_tmux,
     send_to_tmux,
     start_session,
+    strip_ansi,
     validate_project,
+    window_agent_hint,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,11 +111,72 @@ def _configure_logging() -> None:
 
 @dataclass
 class WireQuestion:
-    """A user question extracted from the wire, ready to send to Telegram."""
+    """A user question extracted from a transcript, ready to send to Telegram."""
 
     text: str
     reply_markup: InlineKeyboardMarkup | None
     question_uuid: str
+
+
+def _build_question(questions: list[dict], question_uuid: str) -> WireQuestion | None:
+    """Build a Telegram question with inline keyboard from agent questions.
+
+    Shared by the kimi wire reader (``AskUserQuestion`` args) and the omp
+    session reader (``ask`` tool arguments) — both use the same
+    ``{header?, question, options[{label, description?}]}`` shape.
+
+    Args:
+        questions: Question objects as persisted by the agent.
+        question_uuid: Stable identifier of the tool call (used for callbacks).
+
+    Returns:
+        A WireQuestion, or None when there is nothing to ask.
+    """
+    if not questions:
+        return None
+
+    parts: list[str] = []
+    buttons: list[list[InlineKeyboardButton]] = []
+    # Stable short ID for callback data: always use it so lookup does not
+    # have to know whether the original UUID was truncated.
+    short_id = hashlib.sha256(question_uuid.encode()).hexdigest()[:12]
+
+    for qidx, q in enumerate(questions):
+        header = str(q.get("header") or "").strip()
+        question = str(q.get("question") or "").strip()
+        if header:
+            parts.append(header)
+        if question:
+            parts.append(f"🤔 {question}")
+
+        row: list[InlineKeyboardButton] = []
+        for idx, opt in enumerate(q.get("options", [])):
+            label = str(opt.get("label") or "").strip()
+            desc = str(opt.get("description") or "").strip()
+            if not label:
+                continue
+            # Show description as the button text when available, otherwise label
+            button_text = (desc if desc else label)[:64]
+            # Callback data: q:<short_id>:<question_index>:<option_index>
+            callback_data = f"q:{short_id}:{qidx}:{idx}"
+            row.append(InlineKeyboardButton(button_text, callback_data=callback_data))
+            # Display the option label/description in the message body too
+            if desc:
+                parts.append(f"• {label} — {desc}")
+            else:
+                parts.append(f"• {label}")
+        if row:
+            buttons.append(row)
+
+    if not parts:
+        return None
+
+    reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
+    return WireQuestion(
+        text="\n".join(parts),
+        reply_markup=reply_markup,
+        question_uuid=question_uuid,
+    )
 
 
 class WireTailReader:
@@ -220,55 +286,8 @@ class WireTailReader:
     def _format_question(self, evt: dict) -> WireQuestion | None:
         """Format an AskUserQuestion tool call as a Telegram question with inline keyboard."""
         args = evt.get("args", {})
-        questions = args.get("questions", [])
-        if not questions:
-            return None
-
-        parts: list[str] = []
-        buttons: list[list[InlineKeyboardButton]] = []
-        question_uuid = evt.get("uuid") or evt.get("toolCallId") or ""
-        # Stable short ID for callback data: always use it so lookup does not
-        # have to know whether the original UUID was truncated.
-        short_id = hashlib.sha256(question_uuid.encode()).hexdigest()[:12]
-
-        for qidx, q in enumerate(questions):
-            header = q.get("header", "").strip()
-            question = q.get("question", "").strip()
-            if header:
-                parts.append(header)
-            if question:
-                parts.append(f"🤔 {question}")
-
-            row: list[InlineKeyboardButton] = []
-            for idx, opt in enumerate(q.get("options", [])):
-                label = opt.get("label", "").strip()
-                desc = opt.get("description", "").strip()
-                if not label:
-                    continue
-                # Show description as the button text when available, otherwise label
-                button_text = (desc if desc else label)[:64]
-                # Callback data: q:<short_id>:<question_index>:<option_index>
-                callback_data = f"q:{short_id}:{qidx}:{idx}"
-                row.append(
-                    InlineKeyboardButton(button_text, callback_data=callback_data)
-                )
-                # Display the option label/description in the message body too
-                if desc:
-                    parts.append(f"• {label} — {desc}")
-                else:
-                    parts.append(f"• {label}")
-            if row:
-                buttons.append(row)
-
-        if not parts:
-            return None
-
-        reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
-        return WireQuestion(
-            text="\n".join(parts),
-            reply_markup=reply_markup,
-            question_uuid=question_uuid,
-        )
+        question_uuid = str(evt.get("uuid") or evt.get("toolCallId") or "")
+        return _build_question(args.get("questions", []), question_uuid)
 
     def _extract_text_from_events(
         self, events: list[dict]
@@ -480,11 +499,14 @@ def _get_wire_reader(wire_path: Path) -> WireTailReader:
 
 
 class _WireFileReader:
-    """Incremental reader over an append-only wire.jsonl.
+    """Incremental reader over an append-only JSONL transcript.
 
     Tracks the file byte offset so each poll only reads new lines. Detects
     file replacement/truncation and resets position accordingly. Subclasses
     provide the interpretation of the events.
+
+    Despite the name (and the inherited ``wire_path`` attribute), this is
+    generic: ``OmpTailReader`` points it at an omp session JSONL.
     """
 
     def __init__(self, wire_path: Path) -> None:
@@ -693,11 +715,23 @@ def _detect_provider_errors_for(
         (quota_error, timeout_error) — one or both may be None.
     """
     try:
-        wire_path = _find_kimi_wire_path(project)
+        transcript_path, kind = _structured_transcript(project)
     except Exception:
-        wire_path = None
-    if wire_path is not None and wire_path.exists():
-        reader = _get_wire_quota_reader(wire_path)
+        transcript_path, kind = None, "none"
+    if transcript_path is not None and transcript_path.exists():
+        if kind == "omp-session":
+            omp_message = _get_omp_error_reader(transcript_path).read_new_error(
+                after_ms=since_ms
+            )
+            if omp_message:
+                if _omp_error_is_quota(omp_message):
+                    return omp_message, None
+                if _omp_error_is_timeout(omp_message):
+                    return None, omp_message
+                logger.debug("unhandled omp failed turn: message=%r", omp_message[:200])
+            return None, None
+
+        reader = _get_wire_quota_reader(transcript_path)
         err = reader.read_new_failed_error(after_ms=since_ms)
         if err:
             message = str(err.get("message") or "").strip()
@@ -711,7 +745,7 @@ def _detect_provider_errors_for(
                 message[:200],
             )
         return None, None
-    # No wire file: fall back to tmux text (non-kimi sessions).
+    # No structured transcript: fall back to tmux text (unstructured sessions).
     return detect_quota_error(_tail_since_last_input(full_lines or [])), None
 
 
@@ -774,22 +808,32 @@ def _get_wire_state_reader(wire_path: Path) -> WireTailStateReader:
     return _wire_state_readers[key]
 
 
-def _detect_wire_state(project: str) -> AgentState:
-    """Detect agent state using incremental wire tail reading.
+def _detect_wire_state(project: str, agent: str | None = None) -> AgentState:
+    """Detect agent state using incremental transcript tail reading.
 
-    Falls back to gg-core's detect_state only if no wire file is found.
-    This avoids reading the entire growing wire.jsonl every poll.
+    Handles both structured transcripts (kimi ``wire.jsonl``, omp session
+    JSONL). Falls back to gg-core's ``detect_state`` only if no transcript is
+    found. This avoids reading the entire growing transcript every poll.
+
+    Args:
+        project: Project name.
+        agent: Agent type. When None it is resolved from the session (marker,
+            then tmux window); callers that already know the agent should pass
+            it to avoid a libtmux lookup on every poll.
     """
-    wire_path = _find_kimi_wire_path(project)
+    transcript_path, kind = _structured_transcript(project, agent)
 
-    if wire_path is not None and wire_path.exists():
-        reader = _get_wire_state_reader(wire_path)
+    if transcript_path is not None and transcript_path.exists():
         try:
-            return AgentState.WORKING if reader.is_working() else AgentState.IDLE
+            if kind == "omp-session":
+                working = _get_omp_state_reader(transcript_path).is_working()
+            else:
+                working = _get_wire_state_reader(transcript_path).is_working()
+            return AgentState.WORKING if working else AgentState.IDLE
         except Exception:
             pass
 
-    # Fallback to gg-core's state detection (reads full wire or tmux)
+    # Fallback to gg-core's state detection (reads full transcript or tmux)
     return detect_state(project)
 
 
@@ -888,6 +932,1002 @@ def _get_question_option_label(
         if 0 <= option_index < len(options):
             return options[option_index].get("label", "")  # type: ignore[no-any-return]
     return None
+
+
+# ---------------------------------------------------------------------------
+# omp session reader — structured transcript for oh-my-pi sessions
+#
+# omp appends one JSON object per line to
+# ~/.omp/agent/sessions/<encoded-cwd>/<timestamp>_<sessionId>.jsonl and writes
+# an assistant turn once, at message end. Text, thinking and tool calls share
+# the assistant message's content array, so returning only text blocks keeps
+# Telegram output as quiet as the kimi wire path (no tool chatter, no thinking).
+# ---------------------------------------------------------------------------
+
+# A failed omp turn is an assistant message with stopReason "error" and an
+# errorMessage (omp has no structured turn.ended error object like kimi).
+_OMP_QUOTA_KEYWORDS = ("usage limit", "quota", "rate limit", "billing", "403")
+
+
+def _omp_error_is_quota(message: str) -> bool:
+    """Return True when a failed omp turn looks like a quota/usage failure."""
+    lowered = message.lower()
+    return any(keyword in lowered for keyword in _OMP_QUOTA_KEYWORDS)
+
+
+def _omp_error_is_timeout(message: str) -> bool:
+    """Return True when a failed omp turn looks like a provider timeout."""
+    lowered = message.lower()
+    return any(keyword in lowered for keyword in _WIRE_TIMEOUT_KEYWORDS)
+
+
+class OmpTailReader(_WireFileReader):
+    """Incremental reader for omp session JSONL transcripts.
+
+    Returns assistant text only: thinking blocks and tool calls are skipped, so
+    a turn that runs ten tools still produces at most a few short messages.
+    Deduplication is by assistant message id, plus a content hash as a safety
+    net, mirroring ``WireTailReader``.
+    """
+
+    #: Recent entries retained for state detection.
+    _WINDOW_SIZE = 100
+
+    def __init__(self, session_path: Path) -> None:
+        self._entries: list[dict] = []
+        # Ids already returned: assistant message ids and ask toolCall ids.
+        self._returned_ids: set[str] = set()
+        self._last_returned_hash: str | None = None
+        # ask tool calls are kept unpruned so pending questions survive later
+        # user messages (mirrors WireTailReader._tool_events).
+        self._tool_calls: list[dict] = []
+        self._answered_tool_call_ids: set[str] = set()
+        super().__init__(session_path)
+
+    def _reset(self) -> None:
+        """Reset readings on truncation/replacement; keep dedup state."""
+        self._entries = []
+        self._tool_calls = []
+        super()._reset()
+
+    # -- state ---------------------------------------------------------------
+    @staticmethod
+    def _entry_state(entry: dict) -> AgentState | None:
+        """State implied by one entry, or None when it is not decisive."""
+        entry_type = entry.get("type")
+        if entry_type == "message":
+            message = entry.get("message", {})
+            role = message.get("role")
+            if role in ("user", "toolResult", "bashExecution", "pythonExecution"):
+                return AgentState.WORKING
+            if role == "assistant":
+                if message.get("stopReason") == "toolUse":
+                    return AgentState.WORKING
+                return AgentState.IDLE
+            return None
+        if entry_type == "custom":
+            custom_type = entry.get("customType")
+            if custom_type == "tool_execution_start":
+                return AgentState.WORKING
+            if custom_type == "session_exit":
+                return AgentState.IDLE
+        return None
+
+    def is_working(self) -> bool:
+        """True while the newest decisive entry is an open turn."""
+        self._entries.extend(self._read_new_events())
+        if len(self._entries) > self._WINDOW_SIZE:
+            del self._entries[: -self._WINDOW_SIZE]
+        for entry in reversed(self._entries):
+            state = self._entry_state(entry)
+            if state is not None:
+                return bool(state == AgentState.WORKING)
+        return False
+
+    # -- text ----------------------------------------------------------------
+    @staticmethod
+    def _assistant_text(message: dict) -> list[str]:
+        """Non-empty text blocks of an assistant message (no thinking/tools)."""
+        return [
+            block.get("text", "")
+            for block in message.get("content", [])
+            if block.get("type") == "text" and block.get("text")
+        ]
+
+    @staticmethod
+    def _is_real_user_message(entry: dict) -> bool:
+        """True for real user turns; system-injected context does not reset."""
+        if entry.get("type") != "message":
+            return False
+        message = entry.get("message", {})
+        if message.get("role") != "user":
+            return False
+        content = message.get("content", [])
+        if not content:
+            return False
+        first = content[0]
+        if not isinstance(first, dict):
+            return False
+        return not str(first.get("text", "")).lstrip().startswith("<system")
+
+    def _find_last_real_user_idx(self) -> int:
+        """Return index of the last real user message, or -1 if none."""
+        last = -1
+        for index, entry in enumerate(self._entries):
+            if self._is_real_user_message(entry):
+                last = index
+        return last
+
+    def _collect_new_text(self, entries: list[dict]) -> list[str]:
+        """Text blocks of assistant messages not returned before."""
+        collected: list[str] = []
+        for entry in entries:
+            if entry.get("type") != "message":
+                continue
+            message = entry.get("message", {})
+            if message.get("role") != "assistant":
+                continue
+            text = self._assistant_text(message)
+            if not text:
+                continue
+            entry_id = str(entry.get("id") or "")
+            if entry_id and entry_id in self._returned_ids:
+                continue
+            if entry_id:
+                self._returned_ids.add(entry_id)
+            collected.extend(text)
+        return collected
+
+    def _return_if_new(self, result: list[str]) -> list[str]:
+        """Return result only if its content hash differs from last returned."""
+        if not result:
+            return []
+        content_hash = hashlib.sha256("".join(result).encode()).hexdigest()[:16]
+        if content_hash == self._last_returned_hash:
+            return []
+        self._last_returned_hash = content_hash
+        return result
+
+    def read(self) -> list[str]:
+        """Read new assistant text from the current turn only."""
+        new_entries = self._read_new_events()
+        if not new_entries and not self._entries:
+            return []
+        self._entries.extend(new_entries)
+        self._record_tool_calls(new_entries)
+
+        last_user_idx = self._find_last_real_user_idx()
+        # Prune finished turns so long sessions do not grow without bound.
+        if last_user_idx > 0:
+            self._entries = self._entries[last_user_idx:]
+            last_user_idx = 0
+
+        start = last_user_idx if last_user_idx >= 0 else 0
+        return self._return_if_new(self._collect_new_text(self._entries[start:]))
+
+    def read_latest(self) -> list[str]:
+        """Read the latest assistant text regardless of turn boundaries."""
+        new_entries = self._read_new_events()
+        self._entries.extend(new_entries)
+        self._record_tool_calls(new_entries)
+        return self._return_if_new(self._collect_new_text(self._entries))
+
+    # -- questions -----------------------------------------------------------
+    def _record_tool_calls(self, entries: list[dict]) -> None:
+        """Track ``ask`` tool calls and the tool results that answer them."""
+        for entry in entries:
+            if entry.get("type") != "message":
+                continue
+            message = entry.get("message", {})
+            role = message.get("role")
+            if role == "assistant":
+                for block in message.get("content", []):
+                    if block.get("type") == "toolCall" and block.get("name") == "ask":
+                        self._tool_calls.append(block)
+            elif role == "toolResult":
+                tool_call_id = message.get("toolCallId")
+                if tool_call_id:
+                    self._answered_tool_call_ids.add(str(tool_call_id))
+
+    def read_pending_question(self) -> WireQuestion | None:
+        """Return the latest unanswered ``ask`` question, if any."""
+        new_entries = self._read_new_events()
+        self._entries.extend(new_entries)
+        self._record_tool_calls(new_entries)
+
+        latest: dict | None = None
+        for call in self._tool_calls:
+            latest = call
+
+        if latest is None:
+            return None
+        call_id = str(latest.get("id") or "")
+        if not call_id:
+            return None
+        if call_id in self._returned_ids or call_id in self._answered_tool_call_ids:
+            return None
+
+        arguments = latest.get("arguments")
+        questions = (
+            arguments.get("questions", []) if isinstance(arguments, dict) else []
+        )
+        question = _build_question(questions, call_id)
+        if question:
+            self._returned_ids.add(call_id)
+        return question
+
+    # -- provider errors -----------------------------------------------------
+    def read_new_error(self, after_ms: float | None = None) -> str | None:
+        """Return the errorMessage of the newest failed assistant turn.
+
+        Args:
+            after_ms: Only consider failures at or after this epoch-ms timestamp
+                (when the pending user message was sent), so stale failures from
+                earlier turns are ignored.
+
+        Returns:
+            The provider error message, or None.
+        """
+        latest: tuple[float, str] | None = None
+        for entry in self._read_new_events():
+            if entry.get("type") != "message":
+                continue
+            message = entry.get("message", {})
+            if (
+                message.get("role") != "assistant"
+                or message.get("stopReason") != "error"
+            ):
+                continue
+            error_message = str(message.get("errorMessage") or "").strip()
+            if not error_message:
+                continue
+            timestamp = message.get("timestamp") or 0
+            if after_ms is not None and (
+                not isinstance(timestamp, (int, float)) or timestamp < after_ms
+            ):
+                continue
+            if latest is None or timestamp >= latest[0]:
+                latest = (timestamp, error_message)
+        return latest[1] if latest else None
+
+
+# Per-path readers (text, state and error reads each keep their own position)
+_omp_readers: dict[str, OmpTailReader] = {}
+_omp_state_readers: dict[str, OmpTailReader] = {}
+_omp_error_readers: dict[str, OmpTailReader] = {}
+
+
+def _get_omp_reader(session_path: Path) -> OmpTailReader:
+    """Get or create the text reader for an omp session path."""
+    key = str(session_path)
+    if key not in _omp_readers:
+        _omp_readers[key] = OmpTailReader(session_path)
+    return _omp_readers[key]
+
+
+def _get_omp_state_reader(session_path: Path) -> OmpTailReader:
+    """Get or create the state reader for an omp session path."""
+    key = str(session_path)
+    if key not in _omp_state_readers:
+        _omp_state_readers[key] = OmpTailReader(session_path)
+    return _omp_state_readers[key]
+
+
+def _get_omp_error_reader(session_path: Path) -> OmpTailReader:
+    """Get or create the provider-error reader for an omp session path."""
+    key = str(session_path)
+    if key not in _omp_error_readers:
+        _omp_error_readers[key] = OmpTailReader(session_path)
+    return _omp_error_readers[key]
+
+
+def _find_omp_session_path_uncached(project: str) -> Path | None:
+    """Find the active omp session JSONL for a project.
+
+    Like the kimi lookup, this is working-directory aware: a tmux session may
+    run in a different tree than ``~/<project>``.
+    """
+    from gg_core.core.omp import find_omp_session_path as _core_find
+
+    path: Path | None = _core_find(project)
+    if path is not None:
+        return path
+
+    cwd = get_project_path(project)
+    if cwd is None:
+        return None
+    return _core_find(project, working_dir=str(cwd))  # type: ignore[no-any-return]
+
+
+# Time-based cache for omp session lookups: project -> (path, timestamp)
+_omp_session_cache: dict[str, tuple[Path | None, float]] = {}
+_OMP_SESSION_CACHE_TTL = 60.0
+# A *missing* transcript is cached briefly: omp writes its session file only at
+# the first turn, so caching the miss for a full minute would keep a session on
+# the noisy tmux fallback long after its transcript appeared.
+_OMP_SESSION_MISS_TTL = 10.0
+
+
+def _find_omp_session_path_cached(project: str) -> Path | None:
+    """Cached version of _find_omp_session_path_uncached (short miss TTL)."""
+    now = time.time()
+    if project in _omp_session_cache:
+        path, cached_at = _omp_session_cache[project]
+        ttl = _OMP_SESSION_CACHE_TTL if path is not None else _OMP_SESSION_MISS_TTL
+        if now - cached_at < ttl:
+            return path
+    path = _find_omp_session_path_uncached(project)
+    _omp_session_cache[project] = (path, now)
+    return path
+
+
+# Public name points to the cached version
+_find_omp_session_path = _find_omp_session_path_cached
+
+
+def _extract_omp_text(session_path: Path) -> list[str]:
+    """Extract new assistant text from the current omp turn."""
+    return _get_omp_reader(session_path).read()
+
+
+def _extract_omp_text_latest(session_path: Path) -> list[str]:
+    """Extract the latest omp assistant text regardless of turn boundaries."""
+    return _get_omp_reader(session_path).read_latest()
+
+
+def _extract_omp_pending_question(session_path: Path) -> WireQuestion | None:
+    """Return the latest unanswered omp ``ask`` question, if any."""
+    return _get_omp_reader(session_path).read_pending_question()
+
+
+def _get_omp_question_option_label(
+    session_path: Path, short_id: str, question_index: int, option_index: int
+) -> str | None:
+    """Look up an omp ``ask`` option label for a callback payload.
+
+    Uses a fresh reader so the production reader's position and dedup state
+    are not mutated by a callback lookup.
+    """
+    reader = OmpTailReader(session_path)
+    reader.read()
+    for call in reader._tool_calls:
+        call_id = str(call.get("id") or "")
+        if not call_id:
+            continue
+        if hashlib.sha256(call_id.encode()).hexdigest()[:12] != short_id:
+            continue
+        arguments = call.get("arguments")
+        questions = (
+            arguments.get("questions", []) if isinstance(arguments, dict) else []
+        )
+        if not (0 <= question_index < len(questions)):
+            return None
+        options = questions[question_index].get("options", [])
+        if 0 <= option_index < len(options):
+            return options[option_index].get("label", "")  # type: ignore[no-any-return]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Transcript dispatch — kimi wire.jsonl vs omp session JSONL
+# ---------------------------------------------------------------------------
+
+
+def _resolve_agent_for(project: str) -> str:
+    """Agent of a project, from the strongest available evidence.
+
+    Order:
+      1. the per-session marker gg-core writes for sessions it started;
+      2. the tmux window name, when it identifies a known agent;
+      3. the live transcript — a session started *directly by systemd* (the
+         sandboxed ``gg-docent``/``gg-voice`` setups) has no marker and wraps
+         the agent in a shell, so its window is uninformative; whichever
+         transcript was written most recently is then the running agent;
+      4. the configured default.
+
+    Never raises: an unresolvable project (invalid name, missing session) falls
+    back to the configured default agent.
+    """
+    try:
+        recorded = recorded_agent(project)
+    except Exception:
+        recorded = None
+    if recorded:
+        return str(recorded)
+
+    try:
+        hint = window_agent_hint(project)
+    except Exception:
+        hint = None
+    if hint:
+        return str(hint)
+
+    # Idle sessions can go days without touching their transcript, so recency
+    # (not a freshness cutoff) is what distinguishes the agents here.
+    try:
+        candidates: list[tuple[float, str]] = []
+        for agent, transcript in (
+            ("kimi", _find_kimi_wire_path(project)),
+            ("omp", _find_omp_session_path(project)),
+        ):
+            if transcript is None:
+                continue
+            try:
+                candidates.append((transcript.stat().st_mtime, agent))
+            except OSError:
+                continue
+        if candidates:
+            return max(candidates)[1]
+    except Exception:
+        pass
+
+    # gg_core is imported untyped, so DEFAULT_AGENT is Any at type-check time.
+    return str(DEFAULT_AGENT)
+
+
+def _project_agent(project: str) -> str:
+    """Agent of a running session (see ``_resolve_agent_for``)."""
+    return _resolve_agent_for(project)
+
+
+def _structured_transcript(
+    project: str, agent: str | None = None
+) -> tuple[Path | None, str]:
+    """Return ``(path, kind)`` for a project's structured agent transcript.
+
+    ``kind`` is ``"omp-session"``, ``"kimi-wire"`` or ``"none"``. The agent's
+    own format is tried first and the other one second, so a session started
+    before the per-session agent marker existed is still picked up.
+    """
+    preferred = agent or _resolve_agent_for(project)
+    kinds = ("omp", "kimi") if preferred == "omp" else ("kimi", "omp")
+    for kind in kinds:
+        if kind == "omp":
+            path = _find_omp_session_path(project)
+            if path is not None:
+                return path, "omp-session"
+        else:
+            path = _find_kimi_wire_path(project)
+            if path is not None:
+                return path, "kimi-wire"
+    return None, "none"
+
+
+def _extract_transcript_text(transcript_path: Path, kind: str) -> list[str]:
+    """New assistant text for the current turn, from either transcript kind."""
+    if kind == "omp-session":
+        return _extract_omp_text(transcript_path)
+    return _extract_kimi_wire_text(transcript_path)
+
+
+def _extract_transcript_text_latest(transcript_path: Path, kind: str) -> list[str]:
+    """Latest assistant text regardless of turn, from either transcript kind."""
+    if kind == "omp-session":
+        return _extract_omp_text_latest(transcript_path)
+    return _extract_kimi_wire_text_latest(transcript_path)
+
+
+def _extract_transcript_pending_question(
+    transcript_path: Path, kind: str
+) -> WireQuestion | None:
+    """Pending question from either transcript kind."""
+    if kind == "omp-session":
+        return _extract_omp_pending_question(transcript_path)
+    return _extract_kimi_wire_pending_question(transcript_path)
+
+
+def _get_transcript_question_option_label(
+    transcript_path: Path,
+    kind: str,
+    short_id: str,
+    question_index: int,
+    option_index: int,
+) -> str | None:
+    """Option label lookup for either transcript kind."""
+    if kind == "omp-session":
+        return _get_omp_question_option_label(
+            transcript_path, short_id, question_index, option_index
+        )
+    return _get_question_option_label(
+        transcript_path, short_id, question_index, option_index
+    )
+
+
+def _forget_transcript_paths(project: str) -> None:
+    """Drop cached transcript *path* lookups for a project.
+
+    Called when a message is sent to the session: a fresh omp session creates
+    its transcript only when its first turn starts, so a cached "no transcript"
+    must not outlive the send that creates it (otherwise the poll loop keeps
+    using the noisy tmux fallback for up to the path-cache TTL).
+    """
+    _wire_path_cache.pop(project, None)
+    _omp_session_cache.pop(project, None)
+
+
+def _drop_transcript_caches(project: str, transcript_path: Path) -> None:
+    """Drop cached readers and path lookups for a project (after /clear)."""
+    key = str(transcript_path)
+    for cache in (
+        _wire_readers,
+        _wire_state_readers,
+        _wire_quota_readers,
+        _omp_readers,
+        _omp_state_readers,
+        _omp_error_readers,
+    ):
+        cache.pop(key, None)
+    _wire_path_cache.pop(project, None)
+    _omp_session_cache.pop(project, None)
+
+
+# ---------------------------------------------------------------------------
+# Model switching
+#
+# Both agents resolve the same provider/model specs — kimi keys its models by
+# "<spec>" in ~/.kimi-code/config.toml, omp stores provider/id pairs — so one
+# catalog serves either agent. Only the command differs:
+#
+#   omp   /model <spec>    session.setModel; appends `model_change` to the
+#                          session JSONL, no picker
+#   kimi  /model <name>    opens a searchable picker (the argument becomes the
+#                          search query); Enter selects the highlighted match
+#                          and writes the new default to config.toml, which the
+#                          wire records as `config.update`
+#
+# Both paths are confirmed from the agent's own transcript, so a rejected or
+# mis-ranked selection is reported to the user instead of a false "✅".
+# ---------------------------------------------------------------------------
+
+_MODEL_SWITCH_TIMEOUT = 8.0
+#: Time for an agent to render its picker before we read it.
+_MODEL_PICKER_SETTLE = 1.5
+#: Transcript scan budget for model lookups (transcripts can reach tens of MB):
+#: walk backwards in chunks, up to this many — ~2 MB of recent history.
+_MODEL_SCAN_CHUNK = 256 * 1024
+_MODEL_SCAN_MAX_CHUNKS = 8
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """A switchable model that both kimi and omp can resolve."""
+
+    key: str
+    label: str
+    icon: str
+    spec: str
+
+
+#: Defaults mirror the two model families in use (deepseek + kimi-code), using
+#: the display names both agents show. Override with GG_TELEGRAM_MODELS.
+_DEFAULT_MODEL_CHOICES: tuple[ModelChoice, ...] = (
+    ModelChoice(
+        "deepseek-v4-flash",
+        "DeepSeek V4 Flash",
+        "⚡",
+        "deepseek/deepseek-v4-flash",
+    ),
+    ModelChoice(
+        "deepseek-v4-pro",
+        "DeepSeek V4 Pro",
+        "🟢",
+        "deepseek/deepseek-v4-pro",
+    ),
+    ModelChoice(
+        "deepseek-v4.1-flash",
+        "DeepSeek V4.1 Flash",
+        "🔷",
+        "deepseek/deepseek-flash",
+    ),
+    ModelChoice("kimi-k3", "K3", "🔵", "kimi-code/k3"),
+    ModelChoice("kimi-k3-256k", "K3-256k", "🟦", "kimi-code/k3-256k"),
+    ModelChoice(
+        "kimi-k2.7-highspeed",
+        "K2.7 Code Highspeed",
+        "🟨",
+        "kimi-code/kimi-for-coding-highspeed",
+    ),
+    ModelChoice(
+        "kimi-k2.8-preview",
+        "K2.8 Preview",
+        "🟪",
+        "kimi-code/kimi-for-coding",
+    ),
+)
+
+
+@lru_cache(maxsize=1)
+def _model_choices() -> tuple[ModelChoice, ...]:
+    """Catalog of switchable models.
+
+    ``GG_TELEGRAM_MODELS`` overrides the defaults with a comma-separated list of
+    ``spec|label[|icon]`` entries, e.g.
+    ``deepseek/deepseek-v4-flash|DeepSeek V4 Flash|⚡``.
+    """
+    raw = os.environ.get("GG_TELEGRAM_MODELS", "").strip()
+    if not raw:
+        return _DEFAULT_MODEL_CHOICES
+
+    choices: list[ModelChoice] = []
+    for item in raw.split(","):
+        parts = [part.strip() for part in item.split("|")]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            logger.warning("Ignoring malformed GG_TELEGRAM_MODELS entry: %r", item)
+            continue
+        spec, label = parts[0], parts[1]
+        icon = parts[2] if len(parts) > 2 and parts[2] else "🤖"
+        choices.append(ModelChoice(spec.replace("/", "-"), label, icon, spec))
+    return tuple(choices) or _DEFAULT_MODEL_CHOICES
+
+
+def _model_specs_match(current: str | None, wanted: str) -> bool:
+    """True when two model specs refer to the same model."""
+    if not current:
+        return False
+    current_norm = current.strip().lower()
+    wanted_norm = wanted.strip().lower()
+    if current_norm == wanted_norm:
+        return True
+    # Tolerate an id without its provider ("deepseek-v4-flash" vs
+    # "deepseek/deepseek-v4-flash").
+    return current_norm.rsplit("/", 1)[-1] == wanted_norm.rsplit("/", 1)[-1]
+
+
+def _find_model_choice(key_or_spec: str) -> ModelChoice | None:
+    """Look up a catalog entry by key or spec.
+
+    The first /model keyboards embedded the full spec in the callback data, so
+    specs (and unknown specs) are still accepted to keep those buttons working.
+    """
+    choices = _model_choices()
+    for choice in choices:
+        if key_or_spec in (choice.key, choice.spec):
+            return choice
+    for choice in choices:
+        if _model_specs_match(choice.spec, key_or_spec):
+            return choice
+    if "/" in key_or_spec:
+        return ModelChoice(
+            key_or_spec.replace("/", "-"),
+            key_or_spec.rsplit("/", 1)[-1],
+            "🤖",
+            key_or_spec,
+        )
+    return None
+
+
+def _read_last_json_event(
+    path: Path, needle: str, types: tuple[str, ...]
+) -> dict | None:
+    """Return the newest transcript event of one of ``types`` containing ``needle``.
+
+    Transcripts grow into the tens of MB, so the file is scanned *backwards* in
+    bounded chunks. Returning the newest match within that window matters: a
+    fixed head/tail split would report a stale model (e.g. kimi's startup
+    ``profile.bind``) as the current one once a switch scrolled out of the tail
+    window. When nothing matches inside the budget, None is returned — callers
+    then treat the model as unknown instead of acting on a stale value.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            handle.seek(0, os.SEEK_END)
+            position = handle.tell()
+            # Tail of a line that a chunk boundary cut in half: it is re-joined
+            # with the line's head when the next (earlier) chunk is read, so a
+            # line straddling a boundary is never silently skipped.
+            fragment: str | None = None
+            for _ in range(_MODEL_SCAN_MAX_CHUNKS):
+                if position <= 0:
+                    break
+                size = min(_MODEL_SCAN_CHUNK, position)
+                position -= size
+                handle.seek(position)
+                lines = handle.read(size).splitlines()
+                if position > 0 and lines:
+                    head_fragment, lines = lines[0], lines[1:]
+                else:
+                    head_fragment = None
+                if fragment is not None and lines:
+                    lines[-1] += fragment
+                fragment = head_fragment
+                for line in reversed(lines):
+                    if needle not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict) and event.get("type") in types:
+                        return event
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _kimi_current_model_alias(wire_path: Path | None) -> str | None:
+    """Model alias kimi last bound at startup or switched to (wire.jsonl)."""
+    if wire_path is None or not wire_path.exists():
+        return None
+    event = _read_last_json_event(
+        wire_path, '"modelAlias"', ("profile.bind", "config.update")
+    )
+    alias = event.get("modelAlias") if event else None
+    return alias if isinstance(alias, str) and alias else None
+
+
+def _omp_current_model(session_path: Path | None) -> str | None:
+    """Model omp last switched to (session JSONL ``model_change``)."""
+    if session_path is None or not session_path.exists():
+        return None
+    event = _read_last_json_event(session_path, '"model_change"', ("model_change",))
+    model = event.get("model") if event else None
+    return model if isinstance(model, str) and model else None
+
+
+def _current_model(project: str, agent: str) -> str | None:
+    """Model a session is on: transcript spec, else the name its UI shows.
+
+    The UI fallback covers a fresh omp session, which has no transcript until
+    its first turn (the value is then a display name, not a spec).
+    """
+    try:
+        path, kind = _structured_transcript(project, agent)
+    except Exception:
+        path, kind = None, "none"
+
+    current: str | None = None
+    if path is not None:
+        current = (
+            _omp_current_model(path)
+            if kind == "omp-session"
+            else _kimi_current_model_alias(path)
+        )
+    if current is None and agent == "omp":
+        return _agent_ui_model(project)
+    return current
+
+
+def _normalize_model_text(text: str) -> str:
+    """Lowercase and collapse separators for comparing model names.
+
+    ``"DeepSeek-V4.1 Flash"`` and ``"deepseek v4 1 flash"`` compare equal.
+    """
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _model_names(choice: ModelChoice) -> set[str]:
+    """Normalized names a UI may display for a catalog entry.
+
+    Includes the full spec (omp's confirmation prints ``kimi-code/k3``), the
+    bare id and the display label. Matching stays exact, so ``k3`` is never
+    confirmed by a UI showing ``k3-256k``.
+    """
+    return {
+        _normalize_model_text(choice.label),
+        _normalize_model_text(choice.spec),
+        _normalize_model_text(choice.spec.rsplit("/", 1)[-1]),
+    }
+
+
+def _agent_ui_model(project: str) -> str | None:
+    """Model name the session's own UI currently shows, if visible.
+
+    Signals, most specific first:
+      * omp switch confirmation — ``Session-only model: kimi-code/k3.`` (a spec)
+      * kimi switch confirmation — ``Switched to DeepSeek V4 Flash with thinking on.``
+      * omp composer — ``π > ◒ DeepSeek V4 Flash > …``
+
+    Needed because a *fresh* omp session has no transcript file until its first
+    turn, so the transcript cannot confirm the switch.
+    """
+    lines: list[str] = capture_tmux(project, 80) or []
+    for raw in reversed(lines):
+        line: str = strip_ansi(raw)
+        if "Session-only model:" in line:
+            return line.split("Session-only model:", 1)[1].split(".", 1)[0].strip()
+        if "Switched to" in line and "thinking" in line:
+            tail = line.split("Switched to", 1)[1]
+            return tail.split(" with ", 1)[0].strip()
+        if "π >" in line and line.count(">") >= 2:
+            return line.split(">")[1].replace("◒", "").strip()
+    return None
+
+
+def _ui_confirms_model(project: str, choice: ModelChoice) -> bool:
+    """True when the session's UI displays exactly this model.
+
+    Compares names exactly (after normalization) rather than by substring, so
+    ``K3`` is never confirmed by a UI showing ``K3-256k``.
+    """
+    shown = _agent_ui_model(project)
+    if not shown:
+        return False
+    return _normalize_model_text(shown) in _model_names(choice)
+
+
+def _kimi_config_path() -> Path:
+    """Path to kimi's config (honours ``KIMI_CODE_HOME``)."""
+    home = os.environ.get("KIMI_CODE_HOME")
+    base = Path(home) if home else Path.home() / ".kimi-code"
+    return base / "config.toml"
+
+
+def _kimi_model_metadata() -> dict[str, dict]:
+    """kimi's model table (``spec -> entry``) from its config.toml.
+
+    Empty when the file is missing/unreadable or ``tomllib`` is unavailable
+    (Python 3.10 without the ``tomli`` backport) — the picker row guard is then
+    skipped and the switch relies on the transcript confirmation alone.
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+        logger.debug("tomllib unavailable; kimi display names disabled")
+        return {}
+    try:
+        with open(_kimi_config_path(), "rb") as handle:
+            data = tomllib.load(handle)
+    except Exception as e:  # missing file, unreadable, invalid TOML
+        logger.debug("Could not read kimi model config: %s", e)
+        return {}
+    models = data.get("models")
+    return models if isinstance(models, dict) else {}
+
+
+def _kimi_display_name(spec: str) -> str | None:
+    """Display name kimi's picker uses for a spec, if it is configured."""
+    entry = _kimi_model_metadata().get(spec)
+    if isinstance(entry, dict):
+        name = entry.get("display_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return None
+
+
+def _kimi_picker_highlight(project: str) -> str | None:
+    """Highlighted row of kimi's model picker.
+
+    Returns ``None`` when the picker is not open and an empty string when it is
+    open with no match highlighted.
+    """
+    # Annotated: ggchannels.core re-exports through an untyped package boundary.
+    lines: list[str] = capture_tmux(project, 400) or []
+    clean: list[str] = [strip_ansi(line) for line in lines]
+    if not any("Select a model" in line for line in clean):
+        return None
+    for line in clean:
+        marker = line.find("❯")
+        if marker >= 0:
+            return line[marker + 1 :].strip()
+    return ""
+
+
+def _omp_switch_failure_detail(project: str) -> str:
+    """Best-effort reason omp declined a model switch (from the pane)."""
+    lines: list[str] = capture_tmux(project, 60) or []
+    for raw in reversed(lines):
+        line: str = strip_ansi(raw)
+        if "Unknown model" in line or "Failed to set model" in line:
+            return line.strip()[:160]
+    return "omp did not confirm the switch"
+
+
+def _switch_model_omp(
+    project: str, choice: ModelChoice, *, timeout: float = _MODEL_SWITCH_TIMEOUT
+) -> tuple[bool, str]:
+    """Switch an omp session's model; True once the change is confirmed.
+
+    omp requires no transcript: a fresh session has no session file until its
+    first turn, so the composer's model segment is accepted as confirmation too.
+    """
+    session_path, _ = _structured_transcript(project, "omp")
+
+    if session_path is not None and _model_specs_match(
+        _omp_current_model(session_path), choice.spec
+    ):
+        return True, "already on this model"
+    if session_path is None and _ui_confirms_model(project, choice):
+        return True, "already on this model"
+
+    # omp's `/model <args>` opens the picker and *discards* the argument; the
+    # non-interactive switch is `/switch <selector>` (setModelTemporary).
+    if not send_to_tmux(project, f"/switch {choice.spec}"):
+        return False, "the session did not accept the command"
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.4)
+        if session_path is not None and _model_specs_match(
+            _omp_current_model(session_path), choice.spec
+        ):
+            return True, ""
+        # Fresh sessions have no transcript: the pane prints
+        # "Session-only model: <spec>." which confirms it exactly.
+        if _ui_confirms_model(project, choice):
+            return True, ""
+    return False, _omp_switch_failure_detail(project)
+
+
+def _kimi_switch_failure_detail(project: str) -> str | None:
+    """kimi's own error line for a rejected model alias, or None if not shown."""
+    lines: list[str] = capture_tmux(project, 60) or []
+    for raw in reversed(lines):
+        line: str = strip_ansi(raw)
+        if "Unknown model alias" in line or "Unknown model" in line:
+            return line.strip()[:160]
+    return None
+
+
+def _switch_model_kimi(
+    project: str, choice: ModelChoice, *, timeout: float = _MODEL_SWITCH_TIMEOUT
+) -> tuple[bool, str]:
+    """Switch a kimi session's model through its picker.
+
+    kimi has no non-interactive model switch. ``/model <query>`` is resolved as
+    a model **alias** (``provider/model``, as configured in
+    ``~/.kimi-code/config.toml``): a valid alias opens the picker pre-filtered
+    to it and Enter selects it — persisting it as the default for new sessions
+    — while an unknown alias prints ``Error: Unknown model alias: …`` and opens
+    nothing. The highlighted row is checked against kimi's own display name for
+    the spec *before* selecting, so an ambiguous search can never silently pick
+    a different model.
+    """
+    wire_path = _find_kimi_wire_path(project)
+    display = _kimi_display_name(choice.spec)
+
+    if not send_to_tmux(project, f"/model {choice.spec}"):
+        return False, "the session did not accept the command"
+
+    time.sleep(_MODEL_PICKER_SETTLE)
+    highlighted = _kimi_picker_highlight(project)
+
+    if highlighted is None:
+        if _model_specs_match(_kimi_current_model_alias(wire_path), choice.spec):
+            # No picker, but kimi already applied the alias: nothing left to do.
+            return True, ""
+        error = _kimi_switch_failure_detail(project)
+        if error:
+            # kimi rejected the alias outright — no picker was opened, so there
+            # is nothing to wait for (and nothing to Escape).
+            return False, error
+    elif not highlighted:
+        send_key_tmux(project, "Escape")
+        return False, f"no kimi model matched “{choice.spec}”"
+    elif display and display.lower() not in highlighted.lower():
+        send_key_tmux(project, "Escape")
+        return False, f"kimi highlighted “{highlighted}” instead of “{display}”"
+    else:
+        send_key_tmux(project, "Enter")
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.4)
+        if _model_specs_match(_kimi_current_model_alias(wire_path), choice.spec):
+            return True, ""
+        if _ui_confirms_model(project, choice):
+            return True, ""
+
+    # Never leave a picker open: the next send would land in its search box.
+    send_key_tmux(project, "Escape")
+    error = _kimi_switch_failure_detail(project)
+    if error:
+        return False, error  # kimi's own rejection message
+    current = _kimi_current_model_alias(wire_path)
+    return False, f"kimi is still on “{current or 'an unknown model'}”"
+
+
+def _perform_model_switch(
+    project: str, agent: str, choice: ModelChoice
+) -> tuple[bool, str]:
+    """Switch a session's model using the agent's own command; (ok, detail)."""
+    if agent == "omp":
+        return _switch_model_omp(project, choice)
+    if agent == "kimi":
+        return _switch_model_kimi(project, choice)
+    return (
+        False,
+        f"model switching is implemented for kimi and omp (this session runs {agent})",
+    )
 
 
 # tmux prompt/status lines that should never be sent as a "response"
@@ -1154,6 +2194,26 @@ class ChatState:
     _QUOTA_CHECK_INTERVAL = 10.0
     last_quota_check: float | None = field(default=None)
 
+    def reset_request_state(self) -> None:
+        """Drop per-request state (typing, queued messages, error flags).
+
+        Called when a chat switches project: this state belongs to the previous
+        session, and keeping it would leave a stale typing indicator, run the
+        idle-diagnosis against the new project, re-send the previous project's
+        queued response, or suppress an error notice for the new one.
+        """
+        self.waiting_since = None
+        self.waiting_idle_since = None
+        self.typing_start = None
+        self.typing_timeout_hit = False
+        self.outgoing_text = None
+        self.outgoing_question = None
+        self.quota_notified = False
+        self.timeout_notified = False
+        self.pending_quota_error = None
+        self.pending_timeout_error = None
+        self.last_quota_check = None
+
     def mark_file_sent(self, file_key: str) -> None:
         """Mark a file as sent, with automatic eviction via bounded deque."""
         if file_key not in self.files_sent:
@@ -1306,7 +2366,7 @@ class TelegramAdapter:
             self.chats[chat_id] = ChatState(
                 chat_id=chat_id,
                 project=self.default_project,
-                agent=infer_agent(self.default_project),
+                agent=_resolve_agent_for(self.default_project),
             )
         return self.chats[chat_id]
 
@@ -1316,10 +2376,10 @@ class TelegramAdapter:
         Uses the incremental wire reader to seed dedup without re-reading the
         entire wire file. Falls back to tmux extraction only if no wire exists.
         """
-        wire_path = _find_kimi_wire_path(chat.project)
-        if wire_path is not None and wire_path.exists():
+        transcript_path, kind = _structured_transcript(chat.project, chat.agent)
+        if transcript_path is not None and transcript_path.exists():
             try:
-                cleaned = _extract_kimi_wire_text_latest(wire_path)
+                cleaned = _extract_transcript_text_latest(transcript_path, kind)
                 for line in cleaned:
                     get_dedup().check_and_add(chat.project, line)
                 return
@@ -1353,8 +2413,9 @@ class TelegramAdapter:
         if old_project == project:
             return
         chat.project = project
-        chat.agent = infer_agent(project)
+        chat.agent = _resolve_agent_for(project)
         chat.last_capture_index = 0
+        chat.reset_request_state()
         self._save_chats()
 
     async def _ensure_session(self, project: str) -> tuple[bool, str | None]:
@@ -1397,7 +2458,7 @@ class TelegramAdapter:
 
         # Start the session (runs systemd/tmux commands, must use executor)
         # yolo=True: auto-approve tool calls since there's no interactive terminal
-        agent = infer_agent(project)
+        agent = _resolve_agent_for(project)
         try:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
@@ -1498,12 +2559,12 @@ class TelegramAdapter:
         commands = [
             BotCommand("start", "Start the bot"),
             BotCommand("project", "Show current project"),
-            BotCommand("switch", "Switch or start a project"),
-            BotCommand("projects", "List running projects"),
+            BotCommand("switch", "Switch or start a project (kimi/omp)"),
+            BotCommand("projects", "List running projects and agents"),
             BotCommand("diagnose", "Show what the bot sees"),
             BotCommand("files", "List or send files from project"),
             BotCommand("clear", "Clear the agent session context"),
-            BotCommand("model", "Switch AI model"),
+            BotCommand("model", "Switch AI model (kimi/omp)"),
             BotCommand("status", "Show bot status"),
             BotCommand("help", "Show available commands"),
         ]
@@ -1792,16 +2853,17 @@ class TelegramAdapter:
                 chat.dead_poll_count = 0  # reset counter on healthy capture
 
             # Detect agent state for typing indicator and error handling.
-            # Use our incremental wire tail reader for state detection. This avoids
-            # gg-core's detect_state() which reads the entire growing wire.jsonl
-            # every poll (the 73MB websites wire file was being fully read each time).
-            # We always run this because a kimi session may be idle at the prompt but
-            # still have a pending question in the wire that needs to be sent.
+            # Use our incremental transcript tail reader (kimi wire.jsonl or omp
+            # session JSONL) for state detection. This avoids gg-core's
+            # detect_state() which reads the entire growing transcript every poll
+            # (the 73MB websites wire file was being fully read each time).
+            # We always run this because a session may be idle at the prompt but
+            # still have a pending question in the transcript that needs sending.
             agent_working = False
             state_source = "idle"
             try:
                 agent_state = await loop.run_in_executor(
-                    None, _detect_wire_state, chat.project
+                    None, _detect_wire_state, chat.project, chat.agent
                 )
                 agent_working = agent_state == AgentState.WORKING
                 state_source = "wire"
@@ -1874,29 +2936,38 @@ class TelegramAdapter:
                     chat.waiting_idle_since = now
 
             # Extract response once and reuse for both file detection and sending.
-            # Always try the incremental wire reader first: it is the authoritative
-            # source for kimi sessions and also catches AskUserQuestion prompts while
-            # the agent is idle. Only fall back to brittle tmux extraction for
-            # non-kimi sessions or when there is no wire file at all.
+            # Always try the incremental transcript reader first: it is the
+            # authoritative source for kimi (wire.jsonl) and omp (session JSONL)
+            # sessions, and also catches pending questions while the agent is
+            # idle. Only fall back to brittle tmux extraction when the session
+            # has no structured transcript at all.
             cleaned: list[str] = []
             extraction_source = "none"
-            wire_path: Path | None = None
+            transcript_path: Path | None = None
+            transcript_kind = "none"
             pending_question: WireQuestion | None = None
             try:
-                wire_path = await loop.run_in_executor(
-                    None, _find_kimi_wire_path, chat.project
+                transcript_path, transcript_kind = await loop.run_in_executor(
+                    None, _structured_transcript, chat.project, chat.agent
                 )
-                if wire_path is not None and wire_path.exists():
+                if transcript_path is not None and transcript_path.exists():
                     cleaned = await loop.run_in_executor(
-                        None, _extract_kimi_wire_text, wire_path
+                        None,
+                        _extract_transcript_text,
+                        transcript_path,
+                        transcript_kind,
                     )
                     if cleaned:
-                        extraction_source = "kimi-wire-tail"
+                        extraction_source = f"{transcript_kind}-tail"
                         _vdebug(
-                            f"Chat {chat_id}: extracted {len(cleaned)} lines from kimi wire (tail)"
+                            f"Chat {chat_id}: extracted {len(cleaned)} lines from "
+                            f"{transcript_kind} (tail)"
                         )
                     pending_question = await loop.run_in_executor(
-                        None, _extract_kimi_wire_pending_question, wire_path
+                        None,
+                        _extract_transcript_pending_question,
+                        transcript_path,
+                        transcript_kind,
                     )
                     if pending_question:
                         _vdebug(
@@ -1905,16 +2976,16 @@ class TelegramAdapter:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                _vdebug(f"Chat {chat_id}: kimi wire tail read failed: {e}")
+                _vdebug(f"Chat {chat_id}: transcript tail read failed: {e}")
 
             # Fallback to tmux extraction only when:
             # - we have a pending message from the user,
-            # - no wire file exists for this session,
+            # - no structured transcript exists for this session,
             # - and the extracted tmux text looks meaningful (not just a prompt line).
             if (
                 not cleaned
                 and chat.waiting_since is not None
-                and (wire_path is None or not wire_path.exists())
+                and (transcript_path is None or not transcript_path.exists())
             ):
                 try:
                     cleaned = await loop.run_in_executor(
@@ -1942,7 +3013,7 @@ class TelegramAdapter:
                     _vdebug(f"Chat {chat_id}: response arrived, cancelling diagnosis")
                 else:
                     error_msg = self._diagnose_session_issue(
-                        chat.project, full_lines, wire_path, has_response
+                        chat.project, full_lines, transcript_path, has_response
                     )
                     logger.info(f"Chat {chat_id}: {error_msg}")
                     try:
@@ -2163,7 +3234,7 @@ class TelegramAdapter:
         self,
         project: str,
         lines: list[str],
-        wire_path: Path | None,
+        transcript_path: Path | None,
         has_response: bool,
     ) -> str:
         """Diagnose why the session has been idle for a long time.
@@ -2198,19 +3269,20 @@ class TelegramAdapter:
                 f"systemctl --user restart gg@{project}"
             )
 
-        # If we already extracted a response or question from wire/tmux, the
-        # agent is not actually stuck; we should not have been called, but be
-        # defensive and return a benign message.
+        # If we already extracted a response or question from the transcript or
+        # tmux, the agent is not actually stuck; we should not have been called,
+        # but be defensive and return a benign message.
         if has_response:
             return (
                 "⏳ The agent is still working on your request.\n\n"
                 "A response should arrive shortly."
             )
 
-        # For wire-based sessions, prefer wire evidence over tmux input marker.
-        message_likely_delivered = bool(wire_path and wire_path.exists()) or any(
-            "✨" in line for line in lines[-50:]
-        )
+        # For transcript-backed sessions, prefer transcript evidence over the
+        # tmux input marker (omp has no ✨ marker at all).
+        message_likely_delivered = bool(
+            transcript_path and transcript_path.exists()
+        ) or any("✨" in line for line in lines[-50:])
 
         if message_likely_delivered:
             return (
@@ -2308,15 +3380,19 @@ class TelegramAdapter:
             f"*Commands:*\n"
             f"`/start` - Start the bot\n"
             f"`/project` - Show current project\n"
-            f"`/switch <name>` - Switch to or start a project\n"
-            f"`/projects` - List running projects\n"
+            f"`/switch <name>` - Switch to or start a project (alias: `/connect`)\n"
+            f"`/projects` - List running projects and their agents\n"
+            f"`/model` - Choose the model for the current session\n"
             f"`/status` - Show bot status\n"
+            f"`/diagnose` - Inspect the current session\n"
+            f"`/files` - List files created by the agent\n"
             f"`/clear` - Clear the agent session context\n"
             f"`/help` - Show this help\n\n"
             f"*Tips:*\n"
             f"• Send messages to chat with the AI agent\n"
             f"• Upload files (docs, images) to share with the agent\n"
-            f"• Use `/switch <project>` to work on different projects",
+            f"• Use `/switch <project>` to work on different projects\n"
+            f"• `/model` works for kimi and omp sessions and confirms the switch",
             parse_mode="Markdown",
         )
 
@@ -2370,10 +3446,9 @@ class TelegramAdapter:
 
             # Reset local caches so we don't re-send pre-clear output.
             get_dedup().reset(project)
-            wire_path = _find_kimi_wire_path(project)
-            if wire_path is not None:
-                _wire_readers.pop(str(wire_path), None)
-                _wire_state_readers.pop(str(wire_path), None)
+            transcript_path, _ = _structured_transcript(project, chat.agent)
+            if transcript_path is not None:
+                _drop_transcript_caches(project, transcript_path)
 
             # Drop any queued messages that belong to the pre-clear context.
             chat.outgoing_text = None
@@ -2433,12 +3508,12 @@ class TelegramAdapter:
 
             if started:
                 await update.message.reply_text(
-                    f"✅ Started and switched to project: `{project}`",
+                    f"✅ Started and switched to `{project}` ({chat.agent}).",
                     parse_mode="Markdown",
                 )
             else:
                 await update.message.reply_text(
-                    f"Switched to project: `{project}`",
+                    f"Switched to `{project}` ({chat.agent}).",
                     parse_mode="Markdown",
                 )
 
@@ -2451,17 +3526,20 @@ class TelegramAdapter:
             try:
                 loop = asyncio.get_running_loop()
                 agent_state = await loop.run_in_executor(
-                    None, _detect_wire_state, project
+                    None, _detect_wire_state, project, chat.agent
                 )
 
                 pending_question: WireQuestion | None = None
                 try:
-                    wire_path = await loop.run_in_executor(
-                        None, _find_kimi_wire_path, project
+                    transcript_path, kind = await loop.run_in_executor(
+                        None, _structured_transcript, project, chat.agent
                     )
-                    if wire_path is not None and wire_path.exists():
+                    if transcript_path is not None and transcript_path.exists():
                         pending_question = await loop.run_in_executor(
-                            None, _extract_kimi_wire_pending_question, wire_path
+                            None,
+                            _extract_transcript_pending_question,
+                            transcript_path,
+                            kind,
                         )
                 except asyncio.CancelledError:
                     raise
@@ -2523,16 +3601,17 @@ class TelegramAdapter:
 
         loop = asyncio.get_running_loop()
         try:
-            wire_path = await loop.run_in_executor(
-                None, _find_kimi_wire_path, chat.project
+            transcript_path, kind = await loop.run_in_executor(
+                None, _structured_transcript, chat.project, chat.agent
             )
-            if wire_path is None or not wire_path.exists():
-                await query.answer("Wire file not found")
+            if transcript_path is None or not transcript_path.exists():
+                await query.answer("Transcript not found")
                 return
             option_label = await loop.run_in_executor(
                 None,
-                _get_question_option_label,
-                wire_path,
+                _get_transcript_question_option_label,
+                transcript_path,
+                kind,
                 short_id,
                 question_index,
                 option_index,
@@ -2601,8 +3680,9 @@ class TelegramAdapter:
 
         lines = ["Active GitGantt Projects:"]
         for proj in projects:
-            marker = ">" if proj == current else " "
-            lines.append(f"{marker} `{proj}`")
+            marker = "▶" if proj == current else " "
+            agent = await loop.run_in_executor(None, _project_agent, proj)
+            lines.append(f"{marker} `{proj}` ({agent})")
 
         lines.append(f"\nCurrent: `{current}`")
         lines.append("Use `/switch <project>` to change.")
@@ -2612,28 +3692,38 @@ class TelegramAdapter:
             parse_mode="Markdown",
         )
 
-    # ponytail: hardcoded model list. Add GG_TELEGRAM_MODELS env var if
-    # the set of supported models grows or needs to differ per deployment.
-    _MODELS: list[tuple[str, str, str]] = [
-        ("model:deepseek/deepseek-v4-pro", "DeepSeek V4 Pro", "🟢"),
-        ("model:deepseek/deepseek-v4-flash", "DeepSeek V4 Flash", "⚡"),
-        ("model:kimi-code/k3", "Kimi K3", "🔵"),
-    ]
-
     async def _handle_model(self, update: Update, context: CallbackContext) -> None:
         """Handle /model command — show model selection buttons."""
         assert update.effective_chat is not None
         assert update.message is not None
+        chat = self.get_chat(update.effective_chat.id)
 
-        keyboard = []
-        for callback_data, label, icon in self._MODELS:
-            keyboard.append(
-                [InlineKeyboardButton(f"{icon} {label}", callback_data=callback_data)]
+        loop = asyncio.get_running_loop()
+        current = await loop.run_in_executor(
+            None, _current_model, chat.project, chat.agent
+        )
+
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    f"{choice.icon} {choice.label}", callback_data=f"model:{choice.key}"
+                )
+            ]
+            for choice in _model_choices()
+        ]
+
+        header = f"🤖 Choose a model for `{chat.project}` ({chat.agent}):"
+        if current:
+            header += f"\nNow: `{current}`"
+        if chat.agent not in ("kimi", "omp"):
+            header += (
+                "\n\n⚠️ Switching is implemented for kimi and omp sessions only."
             )
 
         await update.message.reply_text(
-            "🤖 Choose a model:",
+            header,
             reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
         )
 
     async def _handle_model_callback(
@@ -2647,32 +3737,39 @@ class TelegramAdapter:
         assert update.effective_chat is not None
         chat_id = update.effective_chat.id
         chat = self.get_chat(chat_id)
-        model_id = data.removeprefix("model:")
+        choice = _find_model_choice(data.removeprefix("model:"))
+        if choice is None:
+            await update.callback_query.answer("Unknown model", show_alert=True)
+            return True
 
-        # Find display name
-        label = model_id
-        for cb, lbl, _ in self._MODELS:
-            if cb == data:
-                label = lbl
-                break
+        await update.callback_query.answer(f"Switching to {choice.label}…")
 
-        # Send /model command, then a bare Enter to confirm any prompt.
         loop = asyncio.get_running_loop()
-        success = await loop.run_in_executor(
-            None, send_to_tmux, chat.project, f"/model {model_id}"
+        agent = chat.agent
+        ok, detail = await loop.run_in_executor(
+            None, _perform_model_switch, chat.project, agent, choice
         )
-        if success:
-            await loop.run_in_executor(None, send_to_tmux, chat.project, "")
-        if success:
+
+        if not ok:
+            # Plain text: the detail can contain arbitrary agent output.
             await update.callback_query.edit_message_text(
-                f"✅ Switched to **{label}** for `{chat.project}`.",
-                parse_mode="Markdown",
+                f"⚠️ Could not switch {chat.project} to {choice.label} "
+                f"({choice.spec}).\n{detail}"
             )
-        else:
-            await update.callback_query.answer(
-                f"Failed to send to {chat.project}. Is the session running?",
-                show_alert=True,
-            )
+            return True
+
+        current = await loop.run_in_executor(
+            None, _current_model, chat.project, agent
+        )
+        # kimi persists the choice (config.toml default), omp switches the
+        # running session only.
+        scope = "new sessions use it too" if agent == "kimi" else "this session only"
+        extra = f" ({detail})" if detail and detail != "already on this model" else ""
+        await update.callback_query.edit_message_text(
+            f"✅ `{chat.project}` → **{choice.label}** "
+            f"(`{current or choice.spec}`, {scope}){extra}",
+            parse_mode="Markdown",
+        )
         return True
 
     async def _handle_status(self, update: Update, context: CallbackContext) -> None:
@@ -2721,37 +3818,45 @@ class TelegramAdapter:
             f"Agent: `{chat.agent}`",
         ]
 
-        # Wire path and state — use a fresh reader so we don't advance the
+        # Transcript path and state — use a fresh reader so we don't advance the
         # production reader's position or _last_returned_hash.
-        wire_path = _find_kimi_wire_path(project)
-        if wire_path:
-            lines.append("Wire found: `yes`")
+        transcript_path, kind = _structured_transcript(project, chat.agent)
+        lines.append(f"Transcript: `{kind}`")
+        if transcript_path:
             try:
-                size = wire_path.stat().st_size
-                lines.append(f"Wire size: `{size:,} bytes`")
+                size = transcript_path.stat().st_size
+                lines.append(f"Transcript size: `{size:,} bytes`")
                 # Fresh state reader for diagnostics
-                state_reader = WireTailStateReader(wire_path)
+                state_reader = (
+                    OmpTailReader(transcript_path)
+                    if kind == "omp-session"
+                    else WireTailStateReader(transcript_path)
+                )
                 is_working = await loop.run_in_executor(None, state_reader.is_working)
-                lines.append(f"Wire state: `{'WORKING' if is_working else 'IDLE'}`")
+                lines.append(f"Transcript state: `{'WORKING' if is_working else 'IDLE'}`")
             except Exception as e:
-                lines.append(f"Wire state error: `{e}`")
+                lines.append(f"Transcript state error: `{e}`")
         else:
-            lines.append("Wire found: `no`")
+            lines.append("Transcript found: `no`")
 
-        # Wire extraction — fresh reader, read-only
-        wire_extracted: list[str] = []
-        if wire_path:
+        # Transcript extraction — fresh reader, read-only
+        transcript_extracted: list[str] = []
+        if transcript_path:
             try:
-                fresh_reader = WireTailReader(wire_path)
-                wire_extracted = await loop.run_in_executor(
+                fresh_reader = (
+                    OmpTailReader(transcript_path)
+                    if kind == "omp-session"
+                    else WireTailReader(transcript_path)
+                )
+                transcript_extracted = await loop.run_in_executor(
                     None, fresh_reader.read_latest
                 )
-                lines.append(f"Wire extracted lines: `{len(wire_extracted)}`")
-                if wire_extracted:
-                    preview = "\n".join(wire_extracted)[:400]
-                    lines.append(f"Wire preview:\n```\n{preview}\n```")
+                lines.append(f"Transcript extracted lines: `{len(transcript_extracted)}`")
+                if transcript_extracted:
+                    preview = "\n".join(transcript_extracted)[:400]
+                    lines.append(f"Transcript preview:\n```\n{preview}\n```")
             except Exception as e:
-                lines.append(f"Wire extraction error: `{e}`")
+                lines.append(f"Transcript extraction error: `{e}`")
 
         # Tmux extraction
         tmux_extracted: list[str] = []
@@ -2773,7 +3878,7 @@ class TelegramAdapter:
         lines.append(f"Dedup entries for project: `{len(project_hashes)}`")
 
         # Would-send analysis — read-only membership test
-        candidates = wire_extracted if wire_extracted else tmux_extracted
+        candidates = transcript_extracted if transcript_extracted else tmux_extracted
         seen_hashes = set(project_hashes)
         new_candidates: list[str] = []
         for line in candidates:
@@ -3195,6 +4300,10 @@ class TelegramAdapter:
 
             if success:
                 _vdebug(f"Sent to tmux: {text[:50]}")
+                # A fresh omp session writes its transcript only when the first
+                # turn starts: drop the cached lookup so the next poll picks up
+                # the transcript instead of the noisy tmux fallback.
+                _forget_transcript_paths(project)
                 # Set waiting state for extended typing indicator
                 chat.waiting_since = time.time()
                 chat.waiting_idle_since = None

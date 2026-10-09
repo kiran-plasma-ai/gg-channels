@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import libtmux
+from gg_core import ANSI_ESCAPE
 from gg_core.core import Deduplicator, get_dedup
 from libtmux.exc import ObjectDoesNotExist
 
@@ -21,9 +22,22 @@ __all__ = [
     "get_dedup",
     "capture_tmux",
     "send_to_tmux",
+    "send_key_tmux",
+    "strip_ansi",
     "get_project_path",
     "tmux_session_exists",
 ]
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences from captured pane text.
+
+    Panes are captured with escape sequences preserved (so gg-core's cleaner can
+    classify styled lines), which means raw pattern matching on a captured line
+    fails — the escape codes sit *between* the characters being matched.
+    """
+    # str(): gg_core's façade is untyped, so ANSI_ESCAPE resolves to Any.
+    return str(ANSI_ESCAPE.sub("", text))
 
 
 def _get_server() -> libtmux.Server:
@@ -156,6 +170,31 @@ def send_to_tmux(project: str, message: str) -> bool:
 
     except Exception as e:
         logger.error(f"Failed to send to tmux: {e}")
+        return False
+
+
+def send_key_tmux(project: str, key: str) -> bool:
+    """Send a named tmux key (``Enter``, ``Escape``, ``Up``, …) to the agent.
+
+    Unlike ``send_to_tmux`` the key name is not sent literally: tmux resolves
+    it, which is what interactive pickers need (e.g. kimi's ``/model`` list).
+
+    Args:
+        project: Tmux session name
+        key: tmux key name
+
+    Returns:
+        True on success
+    """
+    try:
+        pane = _get_agent_pane(project)
+        if not pane:
+            logger.error(f"Session/pane not found for {project}")
+            return False
+        pane.send_keys(key, literal=False, enter=False)
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send key {key!r} to tmux: {e}")
         return False
 
 

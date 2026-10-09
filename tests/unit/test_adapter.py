@@ -11,55 +11,7 @@ import pytest
 from ggchannels.core import AgentState
 from ggchannels.telegram.adapter import _DEAD_SESSION_CONFIRM_COUNT
 
-
-@pytest.fixture
-def adapter_fixture(tmp_path):
-    """Create adapter with mocked core dependencies and isolated state file."""
-    state_file = tmp_path / "telegram-chats.json"
-    with (
-        patch("ggchannels.telegram.adapter.capture_tmux", return_value=[]),
-        patch("ggchannels.telegram.adapter.send_to_tmux", return_value=True),
-        patch(
-            "ggchannels.telegram.adapter.extract_since_last_input",
-            return_value=[],
-        ),
-        patch(
-            "ggchannels.telegram.adapter.format_for_telegram",
-            side_effect=lambda lines: "\n".join(lines),
-        ),
-        patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
-        patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
-        patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
-        patch("ggchannels.telegram.adapter._check_single_instance", return_value=True),
-        patch("ggchannels.telegram.adapter.start_session", return_value=None),
-        patch(
-            "ggchannels.telegram.adapter.detect_state",
-            return_value=AgentState.IDLE,
-        ),
-        patch(
-            "ggchannels.telegram.adapter._state_file_for_token",
-            lambda token: state_file,
-        ),
-        patch(
-            "ggchannels.telegram.adapter._sent_log_file_for_token",
-            lambda token: tmp_path / "sent-messages.jsonl",
-        ),
-    ):
-        dedup = MagicMock()
-        dedup.check_and_add.return_value = True
-        mock_get_dedup.return_value = dedup
-
-        from ggchannels.telegram.adapter import TelegramAdapter
-
-        adapter = TelegramAdapter(
-            token="test-token",
-            default_project="gg-voice",
-            cold_start_delay=0.0,
-            poll_interval=999,
-        )
-        adapter.bot = MagicMock()
-        adapter.bot.send_message = AsyncMock()
-        yield adapter, tmp_path
+# adapter_fixture lives in conftest.py (shared with test_model_switch.py)
 
 
 class TestSwitchBehavior:
@@ -99,7 +51,8 @@ class TestSwitchBehavior:
                 mock_core["format_for_telegram"],
             ),
             patch("ggchannels.telegram.adapter.get_dedup", lambda: mock_core["dedup"]),
-            patch("ggchannels.telegram.adapter.infer_agent", lambda p: "kimi"),
+            patch("ggchannels.telegram.adapter.recorded_agent", lambda p: None),
+            patch("ggchannels.telegram.adapter.window_agent_hint", lambda p: "kimi"),
             patch("ggchannels.telegram.adapter.validate_project", lambda p: None),
             patch(
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
@@ -343,7 +296,8 @@ class TestDedupPerProject:
             patch("ggchannels.telegram.adapter.extract_since_last_input") as extract,
             patch("ggchannels.telegram.adapter.format_for_telegram") as fmt,
             patch("ggchannels.telegram.adapter.get_dedup", return_value=mock_dedup),
-            patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
+            patch("ggchannels.telegram.adapter.recorded_agent", lambda p: None),
+            patch("ggchannels.telegram.adapter.window_agent_hint", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
             patch(
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
@@ -472,7 +426,8 @@ class TestSendToTmux:
                 "ggchannels.telegram.adapter.get_dedup",
                 return_value=MagicMock(check_and_add=MagicMock(return_value=True)),
             ),
-            patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
+            patch("ggchannels.telegram.adapter.recorded_agent", lambda p: None),
+            patch("ggchannels.telegram.adapter.window_agent_hint", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
             patch(
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
@@ -663,7 +618,8 @@ class TestFileUpload:
                 "ggchannels.telegram.adapter.get_dedup",
                 return_value=MagicMock(check_and_add=MagicMock(return_value=True)),
             ),
-            patch("ggchannels.telegram.adapter.infer_agent", return_value="kimi"),
+            patch("ggchannels.telegram.adapter.recorded_agent", lambda p: None),
+            patch("ggchannels.telegram.adapter.window_agent_hint", return_value="kimi"),
             patch("ggchannels.telegram.adapter.validate_project"),
             patch(
                 "ggchannels.telegram.adapter._check_single_instance", return_value=True
@@ -1915,3 +1871,143 @@ class TestDiagnosisRefinement:
         assert adapter.bot.send_message.call_count == 1
         assert chat.waiting_since is None
         assert chat.waiting_idle_since is None
+
+
+class TestOmpTranscriptPolling:
+    """omp sessions are served from the session JSONL, never the tmux fallback."""
+
+    @staticmethod
+    def _prepared_chat(adapter, agent: str = "omp"):
+        chat = adapter.get_chat(123)
+        chat.agent = agent
+        chat.waiting_since = time.time()
+        chat.last_message = 0  # rate limit clear
+        chat.last_quota_check = time.time()  # skip provider-error probing
+        return chat
+
+    @pytest.mark.asyncio
+    async def test_sends_text_from_omp_transcript(self, adapter_fixture):
+        """Assistant text from the omp session is what reaches Telegram."""
+        adapter, tmp_path = adapter_fixture
+        fake_session = tmp_path / "omp-session.jsonl"
+        fake_session.write_text("{}")
+        chat = self._prepared_chat(adapter)
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_omp_session_path",
+                return_value=fake_session,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_omp_text",
+                return_value=["omp answer"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_omp_pending_question",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_awaited_once()
+        assert "omp answer" in adapter.bot.send_message.call_args.kwargs["text"]
+        assert chat.waiting_since is None
+
+    @pytest.mark.asyncio
+    async def test_tmux_fallback_is_not_used_for_omp(self, adapter_fixture):
+        """The tmux fallback would leak the user's echo and omp TUI chrome."""
+        adapter, tmp_path = adapter_fixture
+        fake_session = tmp_path / "omp-session.jsonl"
+        fake_session.write_text("{}")
+        self._prepared_chat(adapter)
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_omp_session_path",
+                return_value=fake_session,
+            ),
+            patch("ggchannels.telegram.adapter._extract_omp_text", return_value=[]),
+            patch(
+                "ggchannels.telegram.adapter._extract_omp_pending_question",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.WORKING,
+            ),
+            patch("ggchannels.telegram.adapter.extract_since_last_input") as tmux_extract,
+        ):
+            await adapter._poll_chat(123)
+
+        tmux_extract.assert_not_called()
+        adapter.bot.send_message.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_omp_question_is_sent_with_buttons(self, adapter_fixture):
+        """A pending omp ask question reaches Telegram with its keyboard."""
+        adapter, tmp_path = adapter_fixture
+        fake_session = tmp_path / "omp-session.jsonl"
+        fake_session.write_text("{}")
+        self._prepared_chat(adapter)
+
+        question = MagicMock()
+        question.text = "Ship it?"
+        question.question_uuid = "call_ask_1"
+        question.reply_markup = "MARKUP"
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_omp_session_path",
+                return_value=fake_session,
+            ),
+            patch("ggchannels.telegram.adapter._extract_omp_text", return_value=[]),
+            patch(
+                "ggchannels.telegram.adapter._extract_omp_pending_question",
+                return_value=question,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_awaited_once()
+        assert adapter.bot.send_message.call_args.kwargs["text"] == "Ship it?"
+        assert adapter.bot.send_message.call_args.kwargs["reply_markup"] == "MARKUP"
+
+    @pytest.mark.asyncio
+    async def test_kimi_wire_path_still_used(self, adapter_fixture):
+        """Regression: kimi chats keep using wire.jsonl extraction."""
+        adapter, tmp_path = adapter_fixture
+        fake_wire = tmp_path / "fake-wire.jsonl"
+        fake_wire.write_text("{}")
+        chat = self._prepared_chat(adapter, agent="kimi")
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=fake_wire,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_text",
+                return_value=["kimi answer"],
+            ),
+            patch(
+                "ggchannels.telegram.adapter._extract_kimi_wire_pending_question",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._detect_wire_state",
+                return_value=AgentState.IDLE,
+            ),
+        ):
+            await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_awaited_once()
+        assert "kimi answer" in adapter.bot.send_message.call_args.kwargs["text"]
+        assert chat.waiting_since is None

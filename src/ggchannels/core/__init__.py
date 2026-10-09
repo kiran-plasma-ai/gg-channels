@@ -27,14 +27,24 @@ from gg_core.core import (
     is_idle_from_lines,
     is_working_from_lines,
     normalize_agent,
+    recorded_agent,
+    resolve_agent,
     send_keys,
     validate_project,
+    window_agent_hint,
 )
 
 from .file_scanner import ScanError, scan_directory, scan_file
 from .file_uploader import detect_created_files, format_file_list
 from .formatters import format_for_telegram, format_for_voice, format_status
-from .tmux import capture_tmux, get_project_path, send_to_tmux, tmux_session_exists
+from .tmux import (
+    capture_tmux,
+    get_project_path,
+    send_key_tmux,
+    send_to_tmux,
+    strip_ansi,
+    tmux_session_exists,
+)
 
 __all__ = [
     # Agent (from gg-core)
@@ -42,7 +52,10 @@ __all__ = [
     "infer_agent",
     "infer_agent_from_window",
     "normalize_agent",
+    "recorded_agent",
+    "resolve_agent",
     "validate_project",
+    "window_agent_hint",
     # Session management (from gg-core)
     "SessionError",
     "SessionExists",
@@ -69,7 +82,9 @@ __all__ = [
     # Tmux wrappers (local, with error handling)
     "capture_tmux",
     "get_project_path",
+    "send_key_tmux",
     "send_to_tmux",
+    "strip_ansi",
     "tmux_session_exists",
     # Formatters
     "format_for_telegram",

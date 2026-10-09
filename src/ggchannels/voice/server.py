@@ -25,19 +25,44 @@ from starlette.datastructures import URL
 
 from ggchannels import __version__
 from ggchannels.core import (
+    DEFAULT_AGENT,
     AgentState,
     capture_tmux,
     detect_state_from_lines,
     extract_since_last_input,
     format_for_voice,
     get_dedup,
-    infer_agent,
+    get_latest_response,
     list_sessions,
+    resolve_agent,
     send_to_tmux,
     validate_project,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _agent_for(project: str) -> str:
+    """Agent for a project: recorded marker, then tmux window, then default."""
+    try:
+        return str(resolve_agent(project))
+    except Exception:
+        # gg_core is imported untyped, so DEFAULT_AGENT is Any at type-check time.
+        return str(DEFAULT_AGENT)
+
+
+def _latest_output(session: VoiceSession, full_lines: list[str]) -> list[str]:
+    """Latest agent output for a session.
+
+    omp has no ``✨`` pane marker, so its tmux fallback would speak the user's
+    own echo and TUI chrome; read its structured transcript instead. Other
+    agents keep the existing pane-based extraction.
+    """
+    if session.agent == "omp":
+        structured = get_latest_response(session.project, session.agent)
+        if structured:
+            return list(structured)
+    return list(extract_since_last_input(full_lines, agent=session.agent))
 
 # Configuration
 DEFAULT_PROJECT = os.environ.get("GG_VOICE_PROJECT", "gg-manager")
@@ -67,7 +92,7 @@ class VoiceSession:
     session_id: str
     websocket: WebSocket
     project: str = DEFAULT_PROJECT
-    agent: str = "kimi"  # Agent type
+    agent: str = DEFAULT_AGENT  # Agent type
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_activity: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     waiting_for_response: bool = False
@@ -170,7 +195,7 @@ async def wait_for_response(session: VoiceSession) -> str | None:
         if state == AgentState.IDLE:
             dedup.reset(session.session_id)
             full_lines = _capture_tmux(session.project, lines=1000)
-            output = extract_since_last_input(full_lines, agent=session.agent)
+            output = _latest_output(session, full_lines)
             formatted = format_for_voice(output)
             logger.info(
                 f"Voice response [{session.session_id}]: {len(output)} lines, "
@@ -193,7 +218,7 @@ async def wait_for_response(session: VoiceSession) -> str | None:
     # Timeout - return partial response
     dedup.reset(session.session_id)
     full_lines = _capture_tmux(session.project, lines=1000)
-    output = extract_since_last_input(full_lines, agent=session.agent)
+    output = _latest_output(session, full_lines)
     formatted = format_for_voice(output) if output else None
     if formatted:
         logger.info(
@@ -262,7 +287,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     session_id = str(uuid.uuid4())[:8]
     prefs = load_prefs()
     project = prefs.get("project", DEFAULT_PROJECT)
-    agent = infer_agent(project)
+    agent = _agent_for(project)
 
     session = VoiceSession(
         session_id=session_id,
@@ -404,7 +429,7 @@ async def handle_switch_project(session: VoiceSession, data: dict) -> None:
         return
 
     session.project = new_project
-    session.agent = infer_agent(new_project)  # Infer agent for new project
+    session.agent = _agent_for(new_project)  # Resolve agent for new project
 
     prefs = load_prefs()
     prefs["project"] = new_project
