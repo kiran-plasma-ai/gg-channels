@@ -860,7 +860,7 @@ class TestTranscriptSelection:
 
     @pytest.mark.asyncio
     async def test_seed_and_extraction_agree_despite_a_stale_agent(
-        self, adapter_fixture, monkeypatch: pytest.MonkeyPatch
+        self, adapter_fixture, monkeypatch: pytest.MonkeyPatch, record_delivery
     ) -> None:
         """The dedup seed must read the same transcript polling will."""
         adapter, tmp_path = adapter_fixture
@@ -878,6 +878,9 @@ class TestTranscriptSelection:
         monkeypatch.setattr(adapter_module, "recorded_agent", lambda p: "omp")
         monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: stale_wire)
         monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda p: live_omp)
+
+        # Seeding only happens for a chat that has already received something.
+        record_delivery(adapter, 123, "oil_crisis", live_omp.stat().st_mtime)
 
         seeded = []
         dedup = adapter_module.get_dedup()

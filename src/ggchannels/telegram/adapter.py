@@ -485,9 +485,23 @@ class WireTailReader:
 _wire_readers: dict[str, WireTailReader] = {}
 
 
-def _get_wire_reader(wire_path: Path) -> WireTailReader:
-    """Get or create a WireTailReader for a given wire path."""
-    key = str(wire_path)
+def _dedup_key(chat_id: int, project: str) -> str:
+    """Delivery namespace for a chat.
+
+    Several chats can watch one session (the docent bot has a group and a
+    private chat). With a project-wide namespace the first chat to poll
+    consumes the transcript text and the others receive nothing, so delivery
+    state — and the reader that tracks it — is scoped per chat.
+    """
+    return f"{chat_id}:{project}"
+
+
+def _get_wire_reader(wire_path: Path, scope: str = "") -> WireTailReader:
+    """Get or create a WireTailReader for a given wire path.
+
+    ``scope`` namespaces the reader's delivery state (see ``_dedup_key``).
+    """
+    key = f"{wire_path}|{scope}" if scope else str(wire_path)
     if key not in _wire_readers:
         _wire_readers[key] = WireTailReader(wire_path)
     return _wire_readers[key]
@@ -693,8 +707,8 @@ class WireQuotaReader(_WireFileReader):
 _wire_quota_readers: dict[str, WireQuotaReader] = {}
 
 
-def _get_wire_quota_reader(wire_path: Path) -> WireQuotaReader:
-    key = str(wire_path)
+def _get_wire_quota_reader(wire_path: Path, scope: str = "") -> WireQuotaReader:
+    key = f"{wire_path}|{scope}" if scope else str(wire_path)
     if key not in _wire_quota_readers:
         _wire_quota_readers[key] = WireQuotaReader(wire_path)
     return _wire_quota_readers[key]
@@ -704,6 +718,7 @@ def _detect_provider_errors_for(
     project: str,
     since_ms: float | None,
     full_lines: list[str] | None,
+    scope: str = "",
 ) -> tuple[str | None, str | None]:
     """Detect fresh provider errors for a project.
 
@@ -720,9 +735,9 @@ def _detect_provider_errors_for(
         transcript_path, kind = None, "none"
     if transcript_path is not None and transcript_path.exists():
         if kind == "omp-session":
-            omp_message = _get_omp_error_reader(transcript_path).read_new_error(
-                after_ms=since_ms
-            )
+            omp_message = _get_omp_error_reader(
+                transcript_path, scope
+            ).read_new_error(after_ms=since_ms)
             if omp_message:
                 if _omp_error_is_quota(omp_message):
                     return omp_message, None
@@ -731,7 +746,7 @@ def _detect_provider_errors_for(
                 logger.debug("unhandled omp failed turn: message=%r", omp_message[:200])
             return None, None
 
-        reader = _get_wire_quota_reader(transcript_path)
+        reader = _get_wire_quota_reader(transcript_path, scope)
         err = reader.read_new_failed_error(after_ms=since_ms)
         if err:
             message = str(err.get("message") or "").strip()
@@ -886,21 +901,23 @@ def _find_kimi_wire_path_cached(project: str) -> Path | None:
 _find_kimi_wire_path = _find_kimi_wire_path_cached
 
 
-def _extract_kimi_wire_text(wire_path: Path) -> list[str]:
+def _extract_kimi_wire_text(wire_path: Path, scope: str = "") -> list[str]:
     """Extract latest assistant text using incremental wire reader (current turn)."""
-    reader = _get_wire_reader(wire_path)
+    reader = _get_wire_reader(wire_path, scope)
     return reader.read()
 
 
-def _extract_kimi_wire_text_latest(wire_path: Path) -> list[str]:
+def _extract_kimi_wire_text_latest(wire_path: Path, scope: str = "") -> list[str]:
     """Extract the latest assistant text regardless of turn boundaries."""
-    reader = _get_wire_reader(wire_path)
+    reader = _get_wire_reader(wire_path, scope)
     return reader.read_latest()
 
 
-def _extract_kimi_wire_pending_question(wire_path: Path) -> WireQuestion | None:
+def _extract_kimi_wire_pending_question(
+    wire_path: Path, scope: str = ""
+) -> WireQuestion | None:
     """Return the latest unanswered AskUserQuestion from the wire, if any."""
-    reader = _get_wire_reader(wire_path)
+    reader = _get_wire_reader(wire_path, scope)
     return reader.read_pending_question()
 
 
@@ -1197,9 +1214,9 @@ _omp_state_readers: dict[str, OmpTailReader] = {}
 _omp_error_readers: dict[str, OmpTailReader] = {}
 
 
-def _get_omp_reader(session_path: Path) -> OmpTailReader:
-    """Get or create the text reader for an omp session path."""
-    key = str(session_path)
+def _get_omp_reader(session_path: Path, scope: str = "") -> OmpTailReader:
+    """Get or create the text reader for an omp session path (see _dedup_key)."""
+    key = f"{session_path}|{scope}" if scope else str(session_path)
     if key not in _omp_readers:
         _omp_readers[key] = OmpTailReader(session_path)
     return _omp_readers[key]
@@ -1213,9 +1230,9 @@ def _get_omp_state_reader(session_path: Path) -> OmpTailReader:
     return _omp_state_readers[key]
 
 
-def _get_omp_error_reader(session_path: Path) -> OmpTailReader:
+def _get_omp_error_reader(session_path: Path, scope: str = "") -> OmpTailReader:
     """Get or create the provider-error reader for an omp session path."""
-    key = str(session_path)
+    key = f"{session_path}|{scope}" if scope else str(session_path)
     if key not in _omp_error_readers:
         _omp_error_readers[key] = OmpTailReader(session_path)
     return _omp_error_readers[key]
@@ -1265,19 +1282,21 @@ def _find_omp_session_path_cached(project: str) -> Path | None:
 _find_omp_session_path = _find_omp_session_path_cached
 
 
-def _extract_omp_text(session_path: Path) -> list[str]:
+def _extract_omp_text(session_path: Path, scope: str = "") -> list[str]:
     """Extract new assistant text from the current omp turn."""
-    return _get_omp_reader(session_path).read()
+    return _get_omp_reader(session_path, scope).read()
 
 
-def _extract_omp_text_latest(session_path: Path) -> list[str]:
+def _extract_omp_text_latest(session_path: Path, scope: str = "") -> list[str]:
     """Extract the latest omp assistant text regardless of turn boundaries."""
-    return _get_omp_reader(session_path).read_latest()
+    return _get_omp_reader(session_path, scope).read_latest()
 
 
-def _extract_omp_pending_question(session_path: Path) -> WireQuestion | None:
+def _extract_omp_pending_question(
+    session_path: Path, scope: str = ""
+) -> WireQuestion | None:
     """Return the latest unanswered omp ``ask`` question, if any."""
-    return _get_omp_reader(session_path).read_pending_question()
+    return _get_omp_reader(session_path, scope).read_pending_question()
 
 
 def _get_omp_question_option_label(
@@ -1407,27 +1426,31 @@ def _structured_transcript(
     return None, "none"
 
 
-def _extract_transcript_text(transcript_path: Path, kind: str) -> list[str]:
+def _extract_transcript_text(
+    transcript_path: Path, kind: str, scope: str = ""
+) -> list[str]:
     """New assistant text for the current turn, from either transcript kind."""
     if kind == "omp-session":
-        return _extract_omp_text(transcript_path)
-    return _extract_kimi_wire_text(transcript_path)
+        return _extract_omp_text(transcript_path, scope)
+    return _extract_kimi_wire_text(transcript_path, scope)
 
 
-def _extract_transcript_text_latest(transcript_path: Path, kind: str) -> list[str]:
+def _extract_transcript_text_latest(
+    transcript_path: Path, kind: str, scope: str = ""
+) -> list[str]:
     """Latest assistant text regardless of turn, from either transcript kind."""
     if kind == "omp-session":
-        return _extract_omp_text_latest(transcript_path)
-    return _extract_kimi_wire_text_latest(transcript_path)
+        return _extract_omp_text_latest(transcript_path, scope)
+    return _extract_kimi_wire_text_latest(transcript_path, scope)
 
 
 def _extract_transcript_pending_question(
-    transcript_path: Path, kind: str
+    transcript_path: Path, kind: str, scope: str = ""
 ) -> WireQuestion | None:
     """Pending question from either transcript kind."""
     if kind == "omp-session":
-        return _extract_omp_pending_question(transcript_path)
-    return _extract_kimi_wire_pending_question(transcript_path)
+        return _extract_omp_pending_question(transcript_path, scope)
+    return _extract_kimi_wire_pending_question(transcript_path, scope)
 
 
 def _get_transcript_question_option_label(
@@ -1462,6 +1485,7 @@ def _forget_transcript_paths(project: str) -> None:
 def _drop_transcript_caches(project: str, transcript_path: Path) -> None:
     """Drop cached readers and path lookups for a project (after /clear)."""
     key = str(transcript_path)
+    prefix = f"{key}|"
     for cache in (
         _wire_readers,
         _wire_state_readers,
@@ -1470,7 +1494,8 @@ def _drop_transcript_caches(project: str, transcript_path: Path) -> None:
         _omp_state_readers,
         _omp_error_readers,
     ):
-        cache.pop(key, None)
+        for cache_key in [k for k in cache if k == key or k.startswith(prefix)]:
+            cache.pop(cache_key, None)
     _wire_path_cache.pop(project, None)
     _omp_session_cache.pop(project, None)
 
@@ -2329,6 +2354,40 @@ class TelegramAdapter:
         if not _check_single_instance(token):
             raise RuntimeError("Another Telegram bot instance is already running")
 
+    def _last_sent_ts(self, project: str, chat_id: int | None = None) -> float | None:
+        """Timestamp of the newest message delivered for a project, if any.
+
+        Reads the tail of the token-scoped sent log, which is the record of what
+        actually went out (the transcript records what the agent produced).
+        Pass ``chat_id`` to ask about one chat only: delivery is per chat, so a
+        send to one chat says nothing about what another chat has seen.
+        """
+        try:
+            with open(self._sent_log_file, encoding="utf-8") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 64 * 1024))
+                if size > 64 * 1024:
+                    f.readline()  # drop the partial first line
+                records = f.read().splitlines()
+        except OSError:
+            return None
+
+        newest: float | None = None
+        for line in records:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("project") != project:
+                continue
+            if chat_id is not None and record.get("chat_id") != chat_id:
+                continue
+            ts = record.get("ts")
+            if isinstance(ts, (int, float)) and (newest is None or ts > newest):
+                newest = ts
+        return newest
+
     def _log_sent_message(self, chat_id: int, project: str, text: str) -> None:
         """Append a sent-message record to the token-scoped debug log."""
         try:
@@ -2391,15 +2450,38 @@ class TelegramAdapter:
     async def _seed_dedup(self, chat: ChatState) -> None:
         """Seed dedup for a chat's project to prevent flood on connect/switch.
 
-        Uses the incremental wire reader to seed dedup without re-reading the
-        entire wire file. Falls back to tmux extraction only if no wire exists.
+        Scoped per chat (see ``_dedup_key``), because another chat watching the
+        same session must still receive the reply.
+
+        Nothing is seeded when this chat has no delivery history, or when the
+        transcript was written *after* its last delivered message: either way an
+        answer is waiting that only this chat can still receive, and seeding
+        would swallow it for good.  The watermark is per chat - a send to
+        another chat says nothing about what this one has seen.
         """
-        transcript_path, kind = _structured_transcript(chat.project, chat.agent)
+        scope = _dedup_key(chat.chat_id, chat.project)
+        dedup = get_dedup()
+        transcript_path, kind = _structured_transcript(chat.project)
+
         if transcript_path is not None and transcript_path.exists():
             try:
-                cleaned = _extract_transcript_text_latest(transcript_path, kind)
+                last_sent = self._last_sent_ts(chat.project, chat.chat_id)
+                if last_sent is None:
+                    logger.info(
+                        f"Chat {chat.chat_id}: not seeding dedup for "
+                        f"{chat.project} (nothing delivered to this chat yet)"
+                    )
+                    return
+                if transcript_path.stat().st_mtime > last_sent:
+                    logger.info(
+                        f"Chat {chat.chat_id}: not seeding dedup for "
+                        f"{chat.project} (transcript is newer than the last "
+                        f"sent message)"
+                    )
+                    return
+                cleaned = _extract_transcript_text_latest(transcript_path, kind, scope)
                 for line in cleaned:
-                    get_dedup().check_and_add(chat.project, line)
+                    dedup.check_and_add(scope, line)
                 return
             except Exception:
                 pass
@@ -2416,7 +2498,7 @@ class TelegramAdapter:
         except Exception:
             cleaned = []
         for line in cleaned:
-            get_dedup().check_and_add(chat.project, line)
+            dedup.check_and_add(scope, line)
 
     async def set_chat_project(self, chat_id: int, project: str) -> None:
         """Set project for a chat and infer agent.
@@ -2792,6 +2874,7 @@ class TelegramAdapter:
                         chat.project,
                         since_ms,
                         full_lines,
+                        _dedup_key(chat_id, chat.project),
                     )
 
                 if quota_error and not chat.quota_notified:
@@ -2986,6 +3069,7 @@ class TelegramAdapter:
             extraction_source = "none"
             transcript_path: Path | None = None
             transcript_kind = "none"
+            delivery_scope = _dedup_key(chat_id, chat.project)
             pending_question: WireQuestion | None = None
             try:
                 transcript_path, transcript_kind = await loop.run_in_executor(
@@ -2997,6 +3081,7 @@ class TelegramAdapter:
                         _extract_transcript_text,
                         transcript_path,
                         transcript_kind,
+                        delivery_scope,
                     )
                     if cleaned:
                         extraction_source = f"{transcript_kind}-tail"
@@ -3009,6 +3094,7 @@ class TelegramAdapter:
                         _extract_transcript_pending_question,
                         transcript_path,
                         transcript_kind,
+                        delivery_scope,
                     )
                     if pending_question:
                         _vdebug(
@@ -3073,7 +3159,7 @@ class TelegramAdapter:
             dedup = get_dedup()
             new_cleaned = []
             for line in cleaned:
-                if dedup.check_and_add(chat.project, line):
+                if dedup.check_and_add(delivery_scope, line):
                     new_cleaned.append(line)
             cleaned = new_cleaned
 
@@ -3486,7 +3572,7 @@ class TelegramAdapter:
                 return
 
             # Reset local caches so we don't re-send pre-clear output.
-            get_dedup().reset(project)
+            get_dedup().reset(_dedup_key(chat_id, project))
             transcript_path, _ = _structured_transcript(project, chat.agent)
             if transcript_path is not None:
                 _drop_transcript_caches(project, transcript_path)
@@ -3581,6 +3667,7 @@ class TelegramAdapter:
                             _extract_transcript_pending_question,
                             transcript_path,
                             kind,
+                            _dedup_key(chat_id, project),
                         )
                 except asyncio.CancelledError:
                     raise
@@ -3915,8 +4002,8 @@ class TelegramAdapter:
 
         # Dedup state — read-only, do not register anything
         dedup = get_dedup()
-        project_hashes = dedup._seen.get(project, deque())
-        lines.append(f"Dedup entries for project: `{len(project_hashes)}`")
+        project_hashes = dedup._seen.get(_dedup_key(chat_id, project), deque())
+        lines.append(f"Dedup entries for this chat: `{len(project_hashes)}`")
 
         # Would-send analysis — read-only membership test
         candidates = transcript_extracted if transcript_extracted else tmux_extracted

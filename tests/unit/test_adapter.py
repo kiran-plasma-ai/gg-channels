@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import ggchannels.telegram.adapter as adapter_module
 from ggchannels.core import AgentState
 from ggchannels.telegram.adapter import _DEAD_SESSION_CONFIRM_COUNT
 
@@ -111,11 +112,14 @@ class TestSwitchBehavior:
         mocks["dedup"].check_and_add.assert_not_called()
 
     @pytest.mark.anyio
-    async def test_seed_dedup_seeds_with_wire_response(self, fresh_adapter, tmp_path):
+    async def test_seed_dedup_seeds_with_wire_response(
+        self, fresh_adapter, tmp_path, record_delivery
+    ):
         """_seed_dedup seeds dedup with wire response."""
         adapter, mocks = fresh_adapter
         fake_wire = tmp_path / "fake-wire.jsonl"
         fake_wire.write_text("{}")
+        record_delivery(adapter, 123, "gg-voice", fake_wire.stat().st_mtime)
         with (
             patch(
                 "ggchannels.telegram.adapter._find_kimi_wire_path",
@@ -131,8 +135,8 @@ class TestSwitchBehavior:
 
         assert mocks["dedup"].check_and_add.call_count == 2
         calls = mocks["dedup"].check_and_add.call_args_list
-        assert calls[0][0] == ("gg-voice", "existing1")
-        assert calls[1][0] == ("gg-voice", "existing2")
+        assert calls[0][0] == ("123:gg-voice", "existing1")
+        assert calls[1][0] == ("123:gg-voice", "existing2")
 
     def test_get_chat_same_chat_returns_existing(self, fresh_adapter):
         """get_chat with same chat_id returns existing state."""
@@ -362,10 +366,10 @@ class TestDedupPerProject:
 
         await adapter._poll_chat(123)
 
-        # Dedup MUST be called with gg-manager key, NOT gg-voice
+        # Dedup must be scoped to this chat and its current project
         all_keys = [call[0][0] for call in mock_dedup.check_and_add.call_args_list]
-        assert all(k == "gg-manager" for k in all_keys), (
-            f"Expected all dedup keys to be 'gg-manager', got {all_keys}"
+        assert all(k == "123:gg-manager" for k in all_keys), (
+            f"Expected all dedup keys to be '123:gg-manager', got {all_keys}"
         )
 
     @pytest.mark.asyncio
@@ -399,9 +403,9 @@ class TestDedupPerProject:
 
         await adapter._poll_chat(123)
 
-        # Dedup key must be gg-manager
+        # Dedup key must follow the chat into the new project
         all_keys = [call[0][0] for call in mock_dedup.check_and_add.call_args_list]
-        assert all(k == "gg-manager" for k in all_keys), (
+        assert all(k == "123:gg-manager" for k in all_keys), (
             f"Dedup key wrong after switch: {all_keys}"
         )
 
@@ -519,7 +523,7 @@ class TestClearCommand:
                 await adapter._handle_clear(update, context)
 
                 mock_send.assert_called_once_with("gg-voice", "/clear")
-                dedup.reset.assert_called_once_with("gg-voice")
+                dedup.reset.assert_called_once_with("789:gg-voice")
                 assert wire_key not in adapter_module._wire_readers
                 assert wire_key not in adapter_module._wire_state_readers
                 update.message.reply_text.assert_called_once()
@@ -958,12 +962,12 @@ class TestPollChatQueue:
         text_calls = 0
         question_calls = 0
 
-        def extract_text(_wire_path):
+        def extract_text(_wire_path, _scope=""):
             nonlocal text_calls
             text_calls += 1
             return ["agent response"] if text_calls == 1 else []
 
-        def extract_question(_wire_path):
+        def extract_question(_wire_path, _scope=""):
             nonlocal question_calls
             question_calls += 1
             return question if question_calls == 1 else None
@@ -1014,12 +1018,12 @@ class TestPollChatQueue:
         text_calls = 0
         question_calls = 0
 
-        def extract_text(_wire_path):
+        def extract_text(_wire_path, _scope=""):
             nonlocal text_calls
             text_calls += 1
             return ["agent response"] if text_calls == 1 else []
 
-        def extract_question(_wire_path):
+        def extract_question(_wire_path, _scope=""):
             nonlocal question_calls
             question_calls += 1
             return question if question_calls == 1 else None
@@ -2046,3 +2050,197 @@ class TestRestoredChatAgentRefresh:
         await adapter._poll_chat(123)
 
         assert chat.agent == "kimi"
+
+
+class TestPerChatDelivery:
+    """Several chats watching one session must each get the reply.
+
+    Regression: with a project-wide dedup namespace and shared transcript
+    readers, the first chat to poll consumed the answer and the others
+    received nothing (reported live: a command sent from the docent bot's
+    private chat was answered only in its group chat).
+    """
+
+    @pytest.mark.asyncio
+    async def test_both_chats_receive_the_same_reply(self, adapter_fixture, monkeypatch):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.jsonl"
+        session.write_text(
+            json.dumps(
+                {
+                    "type": "message",
+                    "id": "a1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "shared answer"}],
+                        "stopReason": "stop",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+        monkeypatch.setattr("ggchannels.telegram.adapter.recorded_agent", lambda p: "omp")
+
+        group = adapter.get_chat(-5255521550)
+        private = adapter.get_chat(7191525458)
+        for chat in (group, private):
+            chat.project = "gg-docent"
+            chat.agent = "omp"
+            chat.last_message = 0
+            chat.last_quota_check = time.time()
+
+        await adapter._poll_chat(-5255521550)
+        await adapter._poll_chat(7191525458)
+
+        sent = [call.kwargs["text"] for call in adapter.bot.send_message.await_args_list]
+        assert sent.count("shared answer") == 2, sent
+
+    def test_dedup_namespaces_are_per_chat(self) -> None:
+        import ggchannels.telegram.adapter as adapter_module
+
+        assert adapter_module._dedup_key(1, "proj") != adapter_module._dedup_key(2, "proj")
+
+
+class TestSeedSkipsUndeliveredAnswer:
+    """A restart must not seed away an answer that was never sent."""
+
+    @pytest.mark.asyncio
+    async def test_transcript_newer_than_last_sent_is_not_seeded(
+        self, adapter_fixture, monkeypatch
+    ):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.jsonl"
+        session.write_text(
+            json.dumps(
+                {
+                    "type": "message",
+                    "id": "a1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "undelivered answer"}],
+                        "stopReason": "stop",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        adapter._sent_log_file.write_text(
+            json.dumps(
+                {"ts": session.stat().st_mtime - 60, "chat_id": 1, "project": "p", "text": "older"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+
+        chat = adapter.get_chat(1)
+        chat.project = "p"
+        chat.agent = "omp"
+
+        seeded: list[str] = []
+        dedup = adapter_module.get_dedup()
+        dedup.check_and_add.side_effect = lambda key, line: seeded.append(line) or True
+
+        await adapter._seed_dedup(chat)
+
+        assert seeded == []  # nothing suppressed, so the answer can still go out
+
+    @pytest.mark.asyncio
+    async def test_nothing_new_is_seeded(self, adapter_fixture, monkeypatch):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.jsonl"
+        session.write_text(
+            json.dumps(
+                {
+                    "type": "message",
+                    "id": "a1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "delivered answer"}],
+                        "stopReason": "stop",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        adapter._sent_log_file.write_text(
+            json.dumps(
+                {"ts": session.stat().st_mtime + 60, "chat_id": 1, "project": "p", "text": "x"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+
+        chat = adapter.get_chat(1)
+        chat.project = "p"
+        chat.agent = "omp"
+
+        seeded: list[str] = []
+        dedup = adapter_module.get_dedup()
+        dedup.check_and_add.side_effect = lambda key, line: seeded.append(line) or True
+
+        await adapter._seed_dedup(chat)
+
+        assert seeded == ["delivered answer"]
+
+
+class TestSeedWatermarkIsPerChat:
+    """Another chat's delivery must not suppress this chat's answer.
+
+    Regression (observed live): the group chat delivered a reply, and a second
+    later the private chat's restore-seed read that same delivery as "nothing
+    undelivered" and absorbed the reply into its own namespace, so the private
+    chat never saw it (messages_sent stayed 0).
+    """
+
+    @pytest.mark.asyncio
+    async def test_send_to_another_chat_does_not_skip_the_seed(
+        self, adapter_fixture, monkeypatch
+    ):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.jsonl"
+        session.write_text(
+            json.dumps(
+                {
+                    "type": "message",
+                    "id": "a1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "answer for both"}],
+                        "stopReason": "stop",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        adapter._sent_log_file.write_text(
+            json.dumps(
+                {
+                    "ts": session.stat().st_mtime + 1,
+                    "chat_id": 999,  # a different chat got it
+                    "project": "p",
+                    "text": "answer for both",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+
+        chat = adapter.get_chat(1)
+        chat.project = "p"
+        chat.agent = "omp"
+
+        seeded: list[str] = []
+        dedup = adapter_module.get_dedup()
+        dedup.check_and_add.side_effect = lambda key, line: seeded.append(line) or True
+
+        await adapter._seed_dedup(chat)
+
+        assert seeded == [], "another chat's delivery swallowed this chat's answer"

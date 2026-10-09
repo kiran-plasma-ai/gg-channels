@@ -14,6 +14,7 @@ Two concerns live here:
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -78,3 +79,17 @@ def adapter_fixture(tmp_path):
         adapter.bot = MagicMock()
         adapter.bot.send_message = AsyncMock()
         yield adapter, tmp_path
+
+
+@pytest.fixture
+def record_delivery():
+    """Record a delivered message so a chat counts as having history."""
+
+    def _record(adapter, chat_id: int, project: str, ts: float) -> None:
+        adapter._sent_log_file.write_text(
+            json.dumps({"ts": ts, "chat_id": chat_id, "project": project, "text": "previous"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+    return _record
