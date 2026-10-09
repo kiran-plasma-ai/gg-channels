@@ -1,6 +1,10 @@
 # Sandbox configuration for gg-docent
-# Restricts access to only the project directory for safety
-# Allows kimi access to its config in ~/.agents, ~/.kimi-code
+# Restricts access to only the project directory for safety.
+#
+# The agent runs inside bubblewrap: system files are read-only, /tmp is a
+# tmpfs, and only the project directory is writable outside of the agent's
+# own state. omp keeps credentials, the model registry, caches and session
+# transcripts in ~/.omp, and shared skills live in ~/.agents.
 #
 # Requirements: bubblewrap (bwrap) must be installed
 #
@@ -24,10 +28,10 @@ Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --tmpfs /tmp \
   --bind %h/gg-docent %h/gg-docent \
   --bind-try %h/.local %h/.local \
+  --bind-try %h/.omp %h/.omp \
   --bind-try %h/.agents %h/.agents \
-  --bind-try %h/.kimi-code %h/.kimi-code \
   --chdir %h/gg-docent \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.kimi-code/bin/kimi -C 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
+  %h/.local/bin/omp -c 2> >(/usr/bin/logger -t gg-bwrap-%i)'"

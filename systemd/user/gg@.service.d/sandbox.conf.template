@@ -5,9 +5,15 @@
 #
 # This sandbox restricts the AI agent to only access:
 # 1. Its project directory (~/PROJECTNAME)
-# 2. Required tools (~/.local for uv/python/pip)
-# 3. Agent configs (~/.agents, ~/.kimi-code)
+# 2. Required tools (~/.local, which is also where omp is installed)
+# 3. Agent configs (~/.agents, and ~/.omp for omp state/credentials/sessions)
 # 4. System files (read-only)
+#
+# NOTE: this drop-in overrides AGENT_CMD, so it wins over the per-session
+# agent.conf gg-core writes. Keep the agent in this file and the project's own
+# agent in sync (the bot resolves the agent from the marker, then the tmux
+# window, then the newest transcript, so a mismatch shows up as a wrong
+# /status or /model path before it breaks anything).
 #
 # Usage:
 #   1. Copy this file to: ~/.config/systemd/user/gg@<project>.service.d/sandbox.conf
@@ -28,9 +34,9 @@ Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --bind %h/%i %h/%i \
   --bind-try %h/.local %h/.local \
   --bind-try %h/.agents %h/.agents \
-  --bind-try %h/.kimi-code %h/.kimi-code \
+  --bind-try %h/.omp %h/.omp \
   --chdir %h/%i \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.kimi-code/bin/kimi -C 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
+  %h/.local/bin/omp -c 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
