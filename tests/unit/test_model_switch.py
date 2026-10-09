@@ -23,6 +23,7 @@ from ggchannels.telegram.adapter import (
     _model_specs_match,
     _omp_current_model,
     _perform_model_switch,
+    _structured_transcript,
     _switch_model_kimi,
     _switch_model_omp,
     _ui_confirms_model,
@@ -798,3 +799,92 @@ class TestAgentResolution:
         monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: None)
         monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda p: None)
         assert adapter_module._resolve_agent_for("proj") == adapter_module.DEFAULT_AGENT
+
+
+class TestTranscriptSelection:
+    """Transcript selection must follow live evidence, not a stale hint.
+
+    Regression: oil_crisis kept a 5-day-old kimi wire after the project moved
+    to omp. The bot's persisted chat.agent said "kimi", so it read the stale
+    wire and swallowed the omp reply entirely.
+    """
+
+    def test_stale_hint_cannot_shadow_the_live_transcript(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(adapter_module, "recorded_agent", lambda p: "omp")
+        monkeypatch.setattr(
+            adapter_module, "window_agent_hint", lambda p: "kimi"  # even the window lies
+        )
+        stale_wire = _wire_with_alias("kimi-code/k3")
+        live_omp = _omp_session_with_model("deepseek/deepseek-flash")
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: stale_wire)
+        monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda p: live_omp)
+
+        assert _structured_transcript("oil_crisis", "kimi") == (
+            live_omp,
+            "omp-session",
+        )
+
+    def test_hint_used_only_when_evidence_is_inconclusive(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(adapter_module, "recorded_agent", lambda p: None)
+        monkeypatch.setattr(adapter_module, "window_agent_hint", lambda p: None)
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: None)
+        monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda p: None)
+
+        assert _structured_transcript("proj", "omp") == (None, "none")
+
+    def test_resolution_reports_its_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(adapter_module, "recorded_agent", lambda p: "omp")
+        assert adapter_module._resolve_agent("p") == ("omp", "marker")
+
+        monkeypatch.setattr(adapter_module, "recorded_agent", lambda p: None)
+        monkeypatch.setattr(adapter_module, "window_agent_hint", lambda p: "kimi")
+        assert adapter_module._resolve_agent("p") == ("kimi", "window")
+
+        monkeypatch.setattr(adapter_module, "window_agent_hint", lambda p: None)
+        wire = _wire_with_alias("kimi-code/k3")
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: wire)
+        monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda p: None)
+        assert adapter_module._resolve_agent("p") == ("kimi", "transcript")
+
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: None)
+        assert adapter_module._resolve_agent("p") == (
+            str(adapter_module.DEFAULT_AGENT),
+            "default",
+        )
+
+    @pytest.mark.asyncio
+    async def test_seed_and_extraction_agree_despite_a_stale_agent(
+        self, adapter_fixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The dedup seed must read the same transcript polling will."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.project = "oil_crisis"
+        chat.agent = "kimi"  # stale value loaded from disk
+
+        stale_wire = _wire_with_alias("kimi-code/k3")
+        live_omp = _jsonl(
+            [
+                {"type": "message", "id": "u1", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}},
+                {"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "omp reply"}], "stopReason": "stop"}},
+            ]
+        )
+        monkeypatch.setattr(adapter_module, "recorded_agent", lambda p: "omp")
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda p: stale_wire)
+        monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda p: live_omp)
+
+        seeded = []
+        dedup = adapter_module.get_dedup()
+        dedup.check_and_add.side_effect = lambda project, line: seeded.append(line) or True
+
+        await adapter._seed_dedup(chat)
+
+        assert _structured_transcript("oil_crisis", chat.agent)[1] == "omp-session"
+        # The seed came from the omp transcript, not the stale kimi wire.
+        assert seeded == ["omp reply"]

@@ -1313,10 +1313,10 @@ def _get_omp_question_option_label(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_agent_for(project: str) -> str:
-    """Agent of a project, from the strongest available evidence.
+def _resolve_agent(project: str) -> tuple[str, str]:
+    """Agent of a project and the evidence it came from.
 
-    Order:
+    Order of evidence:
       1. the per-session marker gg-core writes for sessions it started;
       2. the tmux window name, when it identifies a known agent;
       3. the live transcript — a session started *directly by systemd* (the
@@ -1325,44 +1325,52 @@ def _resolve_agent_for(project: str) -> str:
          transcript was written most recently is then the running agent;
       4. the configured default.
 
-    Never raises: an unresolvable project (invalid name, missing session) falls
-    back to the configured default agent.
+    Returns:
+        ``(agent, source)`` with source ``"marker"``, ``"window"``,
+        ``"transcript"`` or ``"default"``. Callers that must distinguish a
+        determined answer from the last-resort default (for example to decide
+        whether a caller-supplied hint is better) use the source.
     """
     try:
         recorded = recorded_agent(project)
     except Exception:
         recorded = None
     if recorded:
-        return str(recorded)
+        return str(recorded), "marker"
 
     try:
         hint = window_agent_hint(project)
     except Exception:
         hint = None
     if hint:
-        return str(hint)
+        return str(hint), "window"
 
     # Idle sessions can go days without touching their transcript, so recency
     # (not a freshness cutoff) is what distinguishes the agents here.
     try:
         candidates: list[tuple[float, str]] = []
-        for agent, transcript in (
+        for agent_name, transcript in (
             ("kimi", _find_kimi_wire_path(project)),
             ("omp", _find_omp_session_path(project)),
         ):
             if transcript is None:
                 continue
             try:
-                candidates.append((transcript.stat().st_mtime, agent))
+                candidates.append((transcript.stat().st_mtime, agent_name))
             except OSError:
                 continue
         if candidates:
-            return max(candidates)[1]
+            return max(candidates)[1], "transcript"
     except Exception:
         pass
 
     # gg_core is imported untyped, so DEFAULT_AGENT is Any at type-check time.
-    return str(DEFAULT_AGENT)
+    return str(DEFAULT_AGENT), "default"
+
+
+def _resolve_agent_for(project: str) -> str:
+    """Agent of a project (see ``_resolve_agent`` for the evidence chain)."""
+    return _resolve_agent(project)[0]
 
 
 def _project_agent(project: str) -> str:
@@ -1375,11 +1383,17 @@ def _structured_transcript(
 ) -> tuple[Path | None, str]:
     """Return ``(path, kind)`` for a project's structured agent transcript.
 
-    ``kind`` is ``"omp-session"``, ``"kimi-wire"`` or ``"none"``. The agent's
-    own format is tried first and the other one second, so a session started
-    before the per-session agent marker existed is still picked up.
+    ``kind`` is ``"omp-session"``, ``"kimi-wire"`` or ``"none"``.
+
+    Selection follows the *live* evidence for the session (marker, window name,
+    newest transcript) and never the caller's ``agent`` hint, which can be
+    stale: a project that moved from kimi to omp keeps its old ``wire.jsonl``,
+    and preferring the hinted format made the bot read that stale transcript
+    instead of the live one (a Telegram reply was swallowed that way). The hint
+    is only used when the evidence is inconclusive (source ``"default"``).
     """
-    preferred = agent or _resolve_agent_for(project)
+    resolved, source = _resolve_agent(project)
+    preferred = resolved if source != "default" else (agent or resolved)
     kinds = ("omp", "kimi") if preferred == "omp" else ("kimi", "omp")
     for kind in kinds:
         if kind == "omp":
