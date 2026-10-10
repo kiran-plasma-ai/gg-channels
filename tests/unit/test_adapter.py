@@ -1716,6 +1716,84 @@ class TestDeadSessionHandling:
 
         assert chat.session_dead is False
 
+    @pytest.mark.asyncio
+    async def test_dead_session_restarts_when_user_waiting(self, adapter_fixture):
+        """A session that dies mid-answer is restarted, not just reported."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 60
+        chat.last_quota_check = time.time()  # keep quota check out of this test
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=None,
+            ),
+            patch.object(adapter, "_ensure_session", return_value=(True, None)),
+        ):
+            for _ in range(_DEAD_SESSION_CONFIRM_COUNT):
+                await adapter._poll_chat(123)
+
+        assert chat.session_dead is False
+        text = adapter.bot.send_message.call_args[1]["text"]
+        assert "restarted" in text
+
+    @pytest.mark.asyncio
+    async def test_dead_session_waiting_restart_failure_goes_idle(
+        self, adapter_fixture
+    ):
+        """If the restart attempt fails, the chat still goes idle and notifies."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.waiting_since = time.time() - 60
+        chat.last_quota_check = time.time()
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter.capture_tmux",
+                return_value=None,
+            ),
+            patch.object(adapter, "_ensure_session", return_value=(False, "boom")),
+        ):
+            for _ in range(_DEAD_SESSION_CONFIRM_COUNT):
+                await adapter._poll_chat(123)
+
+        assert chat.session_dead is True
+        text = adapter.bot.send_message.call_args[1]["text"]
+        assert "not running" in text
+
+    @pytest.mark.asyncio
+    async def test_restore_sessions_starts_known_chats(self, adapter_fixture):
+        """Startup restore starts sessions for chats with prior conversation."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.messages_sent = 10
+
+        with patch.object(adapter, "_ensure_session", return_value=(True, None)) as m:
+            await adapter._restore_sessions()
+
+        m.assert_called_once_with(chat.project)
+        assert chat.session_dead is False
+
+    @pytest.mark.asyncio
+    async def test_restore_sessions_skips_inactive_chats(self, adapter_fixture):
+        """Chats without conversation history are not auto-started."""
+        adapter, tmp_path = adapter_fixture
+        adapter.get_chat(123)  # messages_sent == 0 by default
+
+        with patch.object(adapter, "_ensure_session", return_value=(True, None)) as m:
+            await adapter._restore_sessions()
+
+        m.assert_not_called()
+
 
 class TestDiagnosisRefinement:
     """Test that idle-session diagnosis is conservative and not alarmist."""

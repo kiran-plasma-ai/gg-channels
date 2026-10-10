@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -735,9 +736,9 @@ def _detect_provider_errors_for(
         transcript_path, kind = None, "none"
     if transcript_path is not None and transcript_path.exists():
         if kind == "omp-session":
-            omp_message = _get_omp_error_reader(
-                transcript_path, scope
-            ).read_new_error(after_ms=since_ms)
+            omp_message = _get_omp_error_reader(transcript_path, scope).read_new_error(
+                after_ms=since_ms
+            )
             if omp_message:
                 if _omp_error_is_quota(omp_message):
                     return omp_message, None
@@ -2651,6 +2652,11 @@ class TelegramAdapter:
         self._polling = True
         self._poll_task = asyncio.create_task(self._poll_loop())
 
+        # Restore agent sessions that a service/host restart killed. Without
+        # this, every gg@ session stops on restart and the bot stays silent
+        # until each user sends another message.
+        self._restore_task = asyncio.create_task(self._restore_sessions())
+
         logger.info("Telegram adapter started")
 
     @staticmethod
@@ -2683,6 +2689,37 @@ class TelegramAdapter:
             except Exception as e:
                 logger.warning(f"Failed to set bot commands: {e}")
                 return
+
+    async def _restore_sessions(self) -> None:
+        """Start tmux sessions for known chats that are not running.
+
+        A user-manager or host restart stops every gg@ session while the
+        persisted chat state still points at them. Restoring here makes a
+        restart transparent instead of silently dropping conversations.
+        Chats that never had a conversation (messages_sent == 0, e.g.
+        placeholder entries) are skipped.
+        """
+        for chat_id, chat in list(self.chats.items()):
+            if chat.messages_sent <= 0:
+                continue
+            try:
+                started, error = await self._ensure_session(chat.project)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    f"Chat {chat_id}: session restore failed for {chat.project}: {e}"
+                )
+                continue
+            if started and not error:
+                logger.info(
+                    f"Chat {chat_id}: restored session {chat.project} "
+                    f"after adapter start"
+                )
+                chat.session_dead = False
+                chat.dead_poll_count = 0
+                chat.last_dead_check = None
+        self._save_chats()
 
     async def stop(self) -> None:
         """Stop the bot."""
@@ -2906,13 +2943,16 @@ class TelegramAdapter:
             # Dead-session handling: if the tmux session is gone, stop polling this
             # chat and tell the user to /switch. This prevents stuck typing
             # indicators and useless capture attempts when the agent crashes or
-            # the session is stopped.
+            # the session is stopped. If the user was waiting for an answer when
+            # the session died, restart it instead of going idle — otherwise the
+            # user's question is lost until they happen to write again.
             if full_lines is None:
                 chat.dead_poll_count += 1
                 if (
                     not chat.session_dead
                     and chat.dead_poll_count >= _DEAD_SESSION_CONFIRM_COUNT
                 ):
+                    was_waiting = chat.waiting_since is not None
                     logger.warning(
                         f"Chat {chat_id}: tmux session {chat.project} not running "
                         f"({chat.dead_poll_count} consecutive failures), going idle"
@@ -2922,6 +2962,41 @@ class TelegramAdapter:
                     chat.waiting_idle_since = None
                     chat.typing_start = None
                     chat.typing_timeout_hit = False
+
+                    if was_waiting:
+                        try:
+                            started, error = await self._ensure_session(chat.project)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            started, error = False, str(e)
+                        if started and not error:
+                            logger.info(
+                                f"Chat {chat_id}: restarted {chat.project} after "
+                                f"it died mid-answer"
+                            )
+                            chat.session_dead = False
+                            chat.dead_poll_count = 0
+                            chat.last_dead_check = None
+                            try:
+                                await self.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=(
+                                        f"♻️ The {chat.project} session died while "
+                                        f"answering and was restarted.\n\n"
+                                        f"Your last message may have been lost — "
+                                        f"resend it if no answer comes."
+                                    ),
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as e:
+                                logger.error(
+                                    f"Failed to notify chat {chat_id} about "
+                                    f"session restart: {e}"
+                                )
+                            return
+
                     try:
                         await self.bot.send_message(
                             chat_id=chat_id,
@@ -3844,9 +3919,7 @@ class TelegramAdapter:
         if current:
             header += f"\nNow: `{current}`"
         if chat.agent not in ("kimi", "omp"):
-            header += (
-                "\n\n⚠️ Switching is implemented for kimi and omp sessions only."
-            )
+            header += "\n\n⚠️ Switching is implemented for kimi and omp sessions only."
 
         await update.message.reply_text(
             header,
@@ -3886,9 +3959,7 @@ class TelegramAdapter:
             )
             return True
 
-        current = await loop.run_in_executor(
-            None, _current_model, chat.project, agent
-        )
+        current = await loop.run_in_executor(None, _current_model, chat.project, agent)
         # kimi persists the choice (config.toml default), omp switches the
         # running session only.
         scope = "new sessions use it too" if agent == "kimi" else "this session only"
@@ -3961,7 +4032,9 @@ class TelegramAdapter:
                     else WireTailStateReader(transcript_path)
                 )
                 is_working = await loop.run_in_executor(None, state_reader.is_working)
-                lines.append(f"Transcript state: `{'WORKING' if is_working else 'IDLE'}`")
+                lines.append(
+                    f"Transcript state: `{'WORKING' if is_working else 'IDLE'}`"
+                )
             except Exception as e:
                 lines.append(f"Transcript state error: `{e}`")
         else:
@@ -3979,7 +4052,9 @@ class TelegramAdapter:
                 transcript_extracted = await loop.run_in_executor(
                     None, fresh_reader.read_latest
                 )
-                lines.append(f"Transcript extracted lines: `{len(transcript_extracted)}`")
+                lines.append(
+                    f"Transcript extracted lines: `{len(transcript_extracted)}`"
+                )
                 if transcript_extracted:
                     preview = "\n".join(transcript_extracted)[:400]
                     lines.append(f"Transcript preview:\n```\n{preview}\n```")
@@ -4531,6 +4606,13 @@ async def run(token: str, default_project: str = "gg-manager") -> None:
         await adapter.stop()
         health_server.close()
         await health_server.wait_closed()
+        # A wedged executor thread (e.g. a hung libtmux call) can keep the
+        # interpreter alive past systemd's stop timeout, turning every
+        # restart into a SIGKILL delay. Everything is stopped by now, so
+        # flush and exit hard.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 def main() -> None:
