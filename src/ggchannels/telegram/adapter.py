@@ -241,15 +241,33 @@ class WireTailReader:
             return True  # File disappeared
 
     def _read_new_events(self) -> list[dict]:
-        """Read only new lines from the wire file since last read."""
+        """Read only new lines from the wire file since last read.
+
+        A trailing line without a newline is only consumed once it parses as
+        complete JSON. A torn line (writer mid-append) that we skipped past
+        would otherwise be lost forever, since the completed bytes land
+        before our offset — silent message loss with no error.
+        """
         if self._file_changed():
             self._reset()
 
         new_events: list[dict] = []
         try:
-            with open(self.wire_path, encoding="utf-8") as f:
+            with open(self.wire_path, "rb") as f:
                 f.seek(self._position)
-                for line in f:
+                chunk = f.read()
+            consumed = len(chunk)
+            if chunk and not chunk.endswith(b"\n"):
+                last_nl = chunk.rfind(b"\n")
+                tail = chunk[last_nl + 1 :] if last_nl >= 0 else chunk
+                try:
+                    json.loads(tail.decode("utf-8", errors="replace").strip())
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # Torn line: leave it for the next read.
+                    consumed = last_nl + 1 if last_nl >= 0 else 0
+            if consumed:
+                text = chunk[:consumed].decode("utf-8", errors="replace")
+                for line in text.splitlines():
                     line = line.strip()
                     if not line:
                         continue
@@ -257,13 +275,13 @@ class WireTailReader:
                         new_events.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-                self._position = f.tell()
-                try:
-                    stat = self.wire_path.stat()
-                    self._size = stat.st_size
-                    self._inode = stat.st_ino
-                except OSError:
-                    pass
+                self._position += consumed
+            try:
+                stat = self.wire_path.stat()
+                self._size = stat.st_size
+                self._inode = stat.st_ino
+            except OSError:
+                pass
         except OSError:
             pass
         return new_events
@@ -562,16 +580,34 @@ class _WireFileReader:
             return True  # File disappeared
 
     def _read_new_events(self) -> list[dict]:
-        """Read only new lines from the wire file since last read."""
+        """Read only new lines from the wire file since last read.
+
+        A trailing line without a newline is only consumed once it parses as
+        complete JSON. A torn line (writer mid-append) that we skipped past
+        would otherwise be lost forever, since the completed bytes land
+        before our offset — silent message loss with no error.
+        """
         with self._lock:
             if self._file_changed():
                 self._reset()
 
             new_events: list[dict] = []
             try:
-                with open(self.wire_path, encoding="utf-8") as f:
+                with open(self.wire_path, "rb") as f:
                     f.seek(self._position)
-                    for line in f:
+                    chunk = f.read()
+                consumed = len(chunk)
+                if chunk and not chunk.endswith(b"\n"):
+                    last_nl = chunk.rfind(b"\n")
+                    tail = chunk[last_nl + 1 :] if last_nl >= 0 else chunk
+                    try:
+                        json.loads(tail.decode("utf-8", errors="replace").strip())
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        # Torn line: leave it for the next read.
+                        consumed = last_nl + 1 if last_nl >= 0 else 0
+                if consumed:
+                    text = chunk[:consumed].decode("utf-8", errors="replace")
+                    for line in text.splitlines():
                         line = line.strip()
                         if not line:
                             continue
@@ -579,13 +615,13 @@ class _WireFileReader:
                             new_events.append(json.loads(line))
                         except json.JSONDecodeError:
                             continue
-                    self._position = f.tell()
-                    try:
-                        stat = self.wire_path.stat()
-                        self._size = stat.st_size
-                        self._inode = stat.st_ino
-                    except OSError:
-                        pass
+                    self._position += consumed
+                try:
+                    stat = self.wire_path.stat()
+                    self._size = stat.st_size
+                    self._inode = stat.st_ino
+                except OSError:
+                    pass
             except OSError:
                 pass
             return new_events
@@ -2158,6 +2194,12 @@ _DEAD_SESSION_RECHECK_SECONDS = 300
 # from triggering a scary "session is not running" warning.
 _DEAD_SESSION_CONFIRM_COUNT = 3
 
+# Delivery retries for queued outgoing items. The transcript reader marks
+# text as consumed at extraction time, so dropping an item after a failed
+# send would lose the response forever — retry transient Telegram errors
+# and only give up (with an error log) after this many consecutive failures.
+_MAX_SEND_RETRIES = 5
+
 # Blocking tmux/libtmux calls run in a dedicated, deliberately small pool
 # with a hard timeout. A wedged tmux server would otherwise exhaust
 # asyncio's default executor and freeze the whole adapter (observed on the
@@ -2258,6 +2300,10 @@ class ChatState:
     # limited window.
     outgoing_text: list[str] | None = field(default=None)
     outgoing_question: WireQuestion | None = field(default=None)
+    # Consecutive failed Telegram sends for the queued item. Not persisted:
+    # a fresh process starts clean. Capped by _MAX_SEND_RETRIES so a
+    # permanent failure eventually drops the item instead of spinning.
+    outgoing_retries: int = field(default=0)
     # True after we notify the user about a provider quota error. Reset when the
     # error disappears so we can notify again if it recurs later.
     quota_notified: bool = field(default=False)
@@ -3314,12 +3360,12 @@ class TelegramAdapter:
                     text = format_for_telegram(chat.outgoing_text)
                     if text:
                         try:
-                            self._log_sent_message(chat_id, chat.project, text)
                             await self.bot.send_message(
                                 chat_id=chat_id,
                                 text=text,
                                 disable_web_page_preview=True,
                             )
+                            self._log_sent_message(chat_id, chat.project, text)
                             chat.last_message = now
                             chat.messages_sent += 1
                             _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
@@ -3328,16 +3374,32 @@ class TelegramAdapter:
                             chat.waiting_since = None
                             chat.waiting_idle_since = None
                             chat.typing_start = None
+                            chat.outgoing_retries = 0
+                            chat.outgoing_text = None
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:
                             logger.error(f"Failed to send to {chat_id}: {e}")
                             chat.errors_seen += 1
-                            if not agent_working:
-                                chat.waiting_since = None
-                                chat.waiting_idle_since = None
-                                chat.typing_start = None
+                            # Keep the item queued: the transcript reader has
+                            # already consumed it, so dropping here would lose
+                            # the response for good. Cap retries so a
+                            # permanent failure eventually gives up.
+                            chat.outgoing_retries += 1
+                            if chat.outgoing_retries >= _MAX_SEND_RETRIES:
+                                logger.error(
+                                    f"Chat {chat_id}: dropping outgoing text "
+                                    f"after {chat.outgoing_retries} failed sends"
+                                )
+                                chat.outgoing_text = None
+                                chat.outgoing_retries = 0
+                                if not agent_working:
+                                    chat.waiting_since = None
+                                    chat.waiting_idle_since = None
+                                    chat.typing_start = None
                     else:
+                        # Item handled (empty after formatting): drop it.
+                        chat.outgoing_text = None
                         if (
                             not agent_working
                             and chat.waiting_since is not None
@@ -3348,19 +3410,17 @@ class TelegramAdapter:
                             )
                             chat.waiting_since = None
                             chat.waiting_idle_since = None
-                    # Item handled (sent or empty): clear it from the queue
-                    chat.outgoing_text = None
 
                 elif chat.outgoing_question:
                     try:
-                        self._log_sent_message(
-                            chat_id, chat.project, chat.outgoing_question.text
-                        )
                         await self.bot.send_message(
                             chat_id=chat_id,
                             text=chat.outgoing_question.text,
                             reply_markup=chat.outgoing_question.reply_markup,
                             disable_web_page_preview=True,
+                        )
+                        self._log_sent_message(
+                            chat_id, chat.project, chat.outgoing_question.text
                         )
                         chat.last_message = now
                         chat.messages_sent += 1
@@ -3376,14 +3436,23 @@ class TelegramAdapter:
                         chat.waiting_since = None
                         chat.waiting_idle_since = None
                         chat.typing_start = None
+                        chat.outgoing_retries = 0
+                        chat.outgoing_question = None
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
                         logger.error(f"Failed to send question to {chat_id}: {e}")
                         chat.errors_seen += 1
-                    finally:
-                        # ponytail: dropping failed sends; add retry queue if Telegram errors become common
-                        chat.outgoing_question = None
+                        # Keep the question queued and retry: like outgoing
+                        # text, the reader has already consumed it.
+                        chat.outgoing_retries += 1
+                        if chat.outgoing_retries >= _MAX_SEND_RETRIES:
+                            logger.error(
+                                f"Chat {chat_id}: dropping outgoing question "
+                                f"after {chat.outgoing_retries} failed sends"
+                            )
+                            chat.outgoing_question = None
+                            chat.outgoing_retries = 0
 
             # If agent is idle and there's nothing left to send, clear waiting state
             # so the typing indicator stops instead of being stuck for 30s.

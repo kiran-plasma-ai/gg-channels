@@ -1830,6 +1830,30 @@ class TestDeadSessionHandling:
         with pytest.raises(TmuxCallTimeout):
             await _tmux_call(hang, timeout=0.1)
 
+    @pytest.mark.asyncio
+    async def test_failed_send_keeps_outgoing_text_for_retry(self, adapter_fixture):
+        """A failed Telegram send must not drop the already-consumed response."""
+        from ggchannels.telegram.adapter import _MAX_SEND_RETRIES
+
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+        chat.outgoing_text = ["hello"]
+        chat.last_message = 0
+        chat.waiting_since = None
+        adapter.bot.send_message = AsyncMock(side_effect=RuntimeError("network"))
+
+        await adapter._poll_chat(123)
+
+        assert chat.outgoing_text == ["hello"]
+        assert chat.outgoing_retries == 1
+
+        # Exhaust retries: the item is dropped and the counter resets.
+        chat.outgoing_retries = _MAX_SEND_RETRIES - 1
+        await adapter._poll_chat(123)
+
+        assert chat.outgoing_text is None
+        assert chat.outgoing_retries == 0
+
 
 class TestDiagnosisRefinement:
     """Test that idle-session diagnosis is conservative and not alarmist."""

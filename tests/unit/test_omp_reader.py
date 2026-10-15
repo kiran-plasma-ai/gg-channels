@@ -121,7 +121,12 @@ class TestOmpTailReaderText:
                     [
                         _thinking("let me think"),
                         _text("Running ls."),
-                        {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {}},
+                        {
+                            "type": "toolCall",
+                            "id": "c1",
+                            "name": "bash",
+                            "arguments": {},
+                        },
                     ],
                     stop="toolUse",
                 ),
@@ -136,7 +141,9 @@ class TestOmpTailReaderText:
         assert reader.read() == []
 
     def test_reads_appended_messages_incrementally(self) -> None:
-        path = _session([_user("hi"), _assistant("a1", [_text("first")], stop="toolUse")])
+        path = _session(
+            [_user("hi"), _assistant("a1", [_text("first")], stop="toolUse")]
+        )
         reader = OmpTailReader(path)
         assert reader.read() == ["first"]
 
@@ -191,10 +198,7 @@ class TestOmpTailReaderText:
 
         # Same content, new entry id and truncated file (simulates compaction).
         path.write_text(
-            _TITLE_SLOT
-            + "\n"
-            + json.dumps(_assistant("b1", [_text("same")]))
-            + "\n",
+            _TITLE_SLOT + "\n" + json.dumps(_assistant("b1", [_text("same")])) + "\n",
             encoding="utf-8",
         )
         assert reader.read() == []
@@ -302,9 +306,7 @@ class TestOmpTailReaderQuestions:
         assert OmpTailReader(path).read_pending_question() is None
 
     def test_question_without_options_is_plain_text(self) -> None:
-        path = _session(
-            [_ask("call_ask_4", [{"id": "q", "question": "Which dir?"}])]
-        )
+        path = _session([_ask("call_ask_4", [{"id": "q", "question": "Which dir?"}])])
         question = OmpTailReader(path).read_pending_question()
         assert question is not None
         assert question.reply_markup is None
@@ -441,3 +443,38 @@ class TestTranscriptDispatch:
 
         _drop_transcript_caches("proj", path)
         assert str(path) not in adapter_module._omp_readers
+
+
+class TestIncrementalReadTornLines:
+    """A torn final line (writer mid-append) must not be lost forever."""
+
+    def test_torn_final_line_survives_until_complete(self, tmp_path: Path) -> None:
+        path = tmp_path / "session.jsonl"
+        path.write_text(_TITLE_SLOT + "\n")
+        reader = OmpTailReader(path)
+
+        user_line = json.dumps(_user("hi")) + "\n"
+        assistant_raw = json.dumps(_assistant("a1", [_text("hello")]))
+        cut = len(assistant_raw) // 2
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(user_line)
+            handle.write(assistant_raw[:cut])  # torn mid-append
+
+        # The torn tail must not be consumed yet.
+        events = reader._read_new_events()
+        assert [e["id"] for e in events if e.get("type") == "message"] == ["u1"]
+
+        # Completing the line (with its newline) yields it on the next read.
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(assistant_raw[cut:] + "\n")
+        events = reader._read_new_events()
+        assert [e["id"] for e in events if e.get("type") == "message"] == ["a1"]
+
+    def test_complete_line_without_trailing_newline_is_consumed(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "session.jsonl"
+        path.write_text(_TITLE_SLOT + "\n" + json.dumps(_user("hi")))
+        reader = OmpTailReader(path)
+        events = reader._read_new_events()
+        assert [e["id"] for e in events if e.get("type") == "message"] == ["u1"]
