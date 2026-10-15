@@ -10,7 +10,11 @@ import pytest
 
 import ggchannels.telegram.adapter as adapter_module
 from ggchannels.core import AgentState
-from ggchannels.telegram.adapter import _DEAD_SESSION_CONFIRM_COUNT
+from ggchannels.telegram.adapter import (
+    _DEAD_SESSION_CONFIRM_COUNT,
+    TmuxCallTimeout,
+    _tmux_call,
+)
 
 # adapter_fixture lives in conftest.py (shared with test_model_switch.py)
 
@@ -1794,6 +1798,38 @@ class TestDeadSessionHandling:
 
         m.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_poll_treats_capture_timeout_as_dead_session(self, adapter_fixture):
+        """A wedged tmux server (capture timeout) counts toward dead detection."""
+        adapter, tmp_path = adapter_fixture
+        chat = adapter.get_chat(123)
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter._find_kimi_wire_path",
+                return_value=None,
+            ),
+            patch(
+                "ggchannels.telegram.adapter._tmux_call",
+                side_effect=TmuxCallTimeout("capture_tmux"),
+            ),
+        ):
+            for _ in range(_DEAD_SESSION_CONFIRM_COUNT):
+                await adapter._poll_chat(123)
+
+        assert chat.session_dead is True
+
+    @pytest.mark.asyncio
+    async def test_tmux_call_raises_on_timeout(self):
+        """_tmux_call raises TmuxCallTimeout instead of blocking forever."""
+        import time as _time
+
+        def hang() -> None:
+            _time.sleep(5)
+
+        with pytest.raises(TmuxCallTimeout):
+            await _tmux_call(hang, timeout=0.1)
+
 
 class TestDiagnosisRefinement:
     """Test that idle-session diagnosis is conservative and not alarmist."""
@@ -2021,7 +2057,9 @@ class TestOmpTranscriptPolling:
                 "ggchannels.telegram.adapter._detect_wire_state",
                 return_value=AgentState.WORKING,
             ),
-            patch("ggchannels.telegram.adapter.extract_since_last_input") as tmux_extract,
+            patch(
+                "ggchannels.telegram.adapter.extract_since_last_input"
+            ) as tmux_extract,
         ):
             await adapter._poll_chat(123)
 
@@ -2099,9 +2137,7 @@ class TestRestoredChatAgentRefresh:
     """A chat restored from disk must not keep a stale agent."""
 
     @pytest.mark.asyncio
-    async def test_agent_refreshed_on_first_poll(
-        self, adapter_fixture, monkeypatch
-    ):
+    async def test_agent_refreshed_on_first_poll(self, adapter_fixture, monkeypatch):
         adapter, _ = adapter_fixture
         chat = adapter.get_chat(123)
         chat.agent = "kimi"  # as stored on disk before the session changed
@@ -2140,7 +2176,9 @@ class TestPerChatDelivery:
     """
 
     @pytest.mark.asyncio
-    async def test_both_chats_receive_the_same_reply(self, adapter_fixture, monkeypatch):
+    async def test_both_chats_receive_the_same_reply(
+        self, adapter_fixture, monkeypatch
+    ):
         adapter, tmp_path = adapter_fixture
         session = tmp_path / "session.jsonl"
         session.write_text(
@@ -2158,8 +2196,12 @@ class TestPerChatDelivery:
             + "\n",
             encoding="utf-8",
         )
-        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
-        monkeypatch.setattr("ggchannels.telegram.adapter.recorded_agent", lambda p: "omp")
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter._find_omp_session_path", lambda p: session
+        )
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter.recorded_agent", lambda p: "omp"
+        )
 
         group = adapter.get_chat(-5255521550)
         private = adapter.get_chat(7191525458)
@@ -2172,13 +2214,17 @@ class TestPerChatDelivery:
         await adapter._poll_chat(-5255521550)
         await adapter._poll_chat(7191525458)
 
-        sent = [call.kwargs["text"] for call in adapter.bot.send_message.await_args_list]
+        sent = [
+            call.kwargs["text"] for call in adapter.bot.send_message.await_args_list
+        ]
         assert sent.count("shared answer") == 2, sent
 
     def test_dedup_namespaces_are_per_chat(self) -> None:
         import ggchannels.telegram.adapter as adapter_module
 
-        assert adapter_module._dedup_key(1, "proj") != adapter_module._dedup_key(2, "proj")
+        assert adapter_module._dedup_key(1, "proj") != adapter_module._dedup_key(
+            2, "proj"
+        )
 
 
 class TestSeedSkipsUndeliveredAnswer:
@@ -2207,12 +2253,19 @@ class TestSeedSkipsUndeliveredAnswer:
         )
         adapter._sent_log_file.write_text(
             json.dumps(
-                {"ts": session.stat().st_mtime - 60, "chat_id": 1, "project": "p", "text": "older"}
+                {
+                    "ts": session.stat().st_mtime - 60,
+                    "chat_id": 1,
+                    "project": "p",
+                    "text": "older",
+                }
             )
             + "\n",
             encoding="utf-8",
         )
-        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter._find_omp_session_path", lambda p: session
+        )
 
         chat = adapter.get_chat(1)
         chat.project = "p"
@@ -2247,12 +2300,19 @@ class TestSeedSkipsUndeliveredAnswer:
         )
         adapter._sent_log_file.write_text(
             json.dumps(
-                {"ts": session.stat().st_mtime + 60, "chat_id": 1, "project": "p", "text": "x"}
+                {
+                    "ts": session.stat().st_mtime + 60,
+                    "chat_id": 1,
+                    "project": "p",
+                    "text": "x",
+                }
             )
             + "\n",
             encoding="utf-8",
         )
-        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter._find_omp_session_path", lambda p: session
+        )
 
         chat = adapter.get_chat(1)
         chat.project = "p"
@@ -2309,7 +2369,9 @@ class TestSeedWatermarkIsPerChat:
             + "\n",
             encoding="utf-8",
         )
-        monkeypatch.setattr("ggchannels.telegram.adapter._find_omp_session_path", lambda p: session)
+        monkeypatch.setattr(
+            "ggchannels.telegram.adapter._find_omp_session_path", lambda p: session
+        )
 
         chat = adapter.get_chat(1)
         chat.project = "p"

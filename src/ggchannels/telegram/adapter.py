@@ -19,10 +19,13 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, TypeVar
 
 # Note: SessionError, SessionExists, start_session, list_sessions
 # are now re-exported from ggchannels.core for consistency
@@ -2155,6 +2158,44 @@ _DEAD_SESSION_RECHECK_SECONDS = 300
 # from triggering a scary "session is not running" warning.
 _DEAD_SESSION_CONFIRM_COUNT = 3
 
+# Blocking tmux/libtmux calls run in a dedicated, deliberately small pool
+# with a hard timeout. A wedged tmux server would otherwise exhaust
+# asyncio's default executor and freeze the whole adapter (observed on the
+# gateway: hung captures, stop-sigterm timeouts, SIGKILL on every service
+# stop). Hung calls lose their slot instead of starving other chats, and
+# TmuxCallTimeout converts a hang into a plain failure the callers already
+# handle. Restart=always reaps threads stuck forever.
+_TMUX_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gg-tmux")
+_TMUX_CALL_TIMEOUT = 20.0
+
+
+class TmuxCallTimeout(Exception):
+    """A blocking tmux call did not finish within its timeout."""
+
+
+_T = TypeVar("_T")
+
+
+async def _tmux_call(
+    func: Callable[..., _T], *args: Any, timeout: float = _TMUX_CALL_TIMEOUT
+) -> _T:
+    """Run a blocking tmux/libtmux call off-loop with a hard timeout.
+
+    Raises TmuxCallTimeout if the call does not finish in time, so a wedged
+    tmux server degrades into the same failure paths callers already use for
+    missing sessions instead of blocking forever.
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(_TMUX_EXECUTOR, func, *args), timeout
+        )
+    except asyncio.TimeoutError as e:
+        name = getattr(func, "__name__", repr(func))
+        logger.warning(f"tmux call {name} timed out after {timeout:.0f}s")
+        raise TmuxCallTimeout(name) from e
+
+
 # Minimum continuous idle time before diagnosing a slow/unresponsive agent.
 # This prevents false alarms when the agent briefly reports IDLE between steps
 # or when the user is simply reading a long response.
@@ -2534,11 +2575,12 @@ class TelegramAdapter:
             error_message: None on success, error string on failure
         """
         # Check if already running
-        loop = asyncio.get_running_loop()
         try:
-            sessions = await loop.run_in_executor(None, list_sessions)
+            sessions = await _tmux_call(list_sessions)
             if project in sessions:
                 return False, None
+        except TmuxCallTimeout:
+            logger.debug("list_sessions timed out; assuming session not running")
         except Exception as e:
             logger.debug(f"Failed to list sessions: {e}")
             # Fall through to start attempt
@@ -2561,11 +2603,12 @@ class TelegramAdapter:
         # yolo=True: auto-approve tool calls since there's no interactive terminal
         agent = _resolve_agent_for(project)
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(
-                None, lambda: start_session(project, agent, yolo=True)
+            await _tmux_call(
+                lambda: start_session(project, agent, yolo=True), timeout=60.0
             )
             return True, None
+        except TmuxCallTimeout:
+            return False, "timed out starting session (tmux server unreachable)"
         except SessionExists:
             return False, None
         except SessionError as e:
@@ -2879,11 +2922,13 @@ class TelegramAdapter:
                     return
                 chat.last_dead_check = now
 
-            # Run synchronous tmux/libtmux calls in executor to avoid blocking
-            # the event loop for other chats. None means the session is gone.
-            full_lines = await loop.run_in_executor(
-                None, capture_tmux, chat.project, 1000
-            )
+            # Run synchronous tmux/libtmux calls off-loop with a hard timeout
+            # so a wedged tmux server cannot freeze the adapter. None means
+            # the session is gone (or unreachable).
+            try:
+                full_lines = await _tmux_call(capture_tmux, chat.project, 1000)
+            except TmuxCallTimeout:
+                full_lines = None
 
             # Provider-error detection (quota / timeout). Only check while we
             # are waiting for a response; throttle to once every
@@ -3637,8 +3682,10 @@ class TelegramAdapter:
                 )
                 return
 
-            loop = asyncio.get_running_loop()
-            success = await loop.run_in_executor(None, send_to_tmux, project, "/clear")
+            try:
+                success = await _tmux_call(send_to_tmux, project, "/clear")
+            except TmuxCallTimeout:
+                success = False
             if not success:
                 await update.message.reply_text(
                     f"❌ Failed to send /clear to `{project}`.",
@@ -3836,12 +3883,13 @@ class TelegramAdapter:
         full_message = f"{prefix}{option_label}"
 
         try:
-            ok = await loop.run_in_executor(
-                None, send_to_tmux, chat.project, full_message
-            )
+            ok = await _tmux_call(send_to_tmux, chat.project, full_message)
             if not ok:
                 await query.answer("Failed to send to agent")
                 return
+        except TmuxCallTimeout:
+            await query.answer("Failed to send to agent (timeout)")
+            return
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -3870,7 +3918,10 @@ class TelegramAdapter:
 
         loop = asyncio.get_running_loop()
         try:
-            projects = await loop.run_in_executor(None, list_sessions)
+            projects = await _tmux_call(list_sessions)
+        except TmuxCallTimeout:
+            logger.debug("list_sessions timed out")
+            projects = []
         except Exception as e:
             logger.debug(f"Failed to list sessions: {e}")
             projects = []
@@ -4064,7 +4115,7 @@ class TelegramAdapter:
         # Tmux extraction
         tmux_extracted: list[str] = []
         try:
-            full_lines = await loop.run_in_executor(None, capture_tmux, project, 1000)
+            full_lines = await _tmux_call(capture_tmux, project, 1000)
             tmux_extracted = await loop.run_in_executor(
                 None, extract_since_last_input, full_lines, chat.agent
             )
@@ -4357,7 +4408,10 @@ class TelegramAdapter:
             )
         parts.append(f"📎 User uploaded file: {dest_path.name}")
         tmux_msg = "\n".join(parts)
-        success = await loop.run_in_executor(None, send_to_tmux, project, tmux_msg)
+        try:
+            success = await _tmux_call(send_to_tmux, project, tmux_msg)
+        except TmuxCallTimeout:
+            success = False
 
         if success:
             await update.message.reply_text(
@@ -4468,7 +4522,10 @@ class TelegramAdapter:
             )
         parts.append(f"📎 User uploaded a photo: {dest_path.name}")
         tmux_msg = "\n".join(parts)
-        success = await loop.run_in_executor(None, send_to_tmux, project, tmux_msg)
+        try:
+            success = await _tmux_call(send_to_tmux, project, tmux_msg)
+        except TmuxCallTimeout:
+            success = False
 
         if success:
             await update.message.reply_text(
@@ -4498,8 +4555,10 @@ class TelegramAdapter:
             await context.bot.send_chat_action(chat_id=chat_id, action="typing")
 
             formatted = f"[Telegram:{chat_id}] {text}" if self.include_prefix else text
-            loop = asyncio.get_running_loop()
-            success = await loop.run_in_executor(None, send_to_tmux, project, formatted)
+            try:
+                success = await _tmux_call(send_to_tmux, project, formatted)
+            except TmuxCallTimeout:
+                success = False
 
             if success:
                 _vdebug(f"Sent to tmux: {text[:50]}")
@@ -4526,9 +4585,10 @@ class TelegramAdapter:
                 # Try to start the session and retry
                 started, error = await self._ensure_session(project)
                 if started and not error:
-                    success = await loop.run_in_executor(
-                        None, send_to_tmux, project, formatted
-                    )
+                    try:
+                        success = await _tmux_call(send_to_tmux, project, formatted)
+                    except TmuxCallTimeout:
+                        success = False
                     if success:
                         chat.waiting_since = time.time()
                         chat.waiting_idle_since = None
