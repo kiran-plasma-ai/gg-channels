@@ -1,7 +1,7 @@
 [Unit]
 Description=gg-channels Telegram Bot
 # Start after the tmux session is ready (telegram uses gg-voice project)
-Requires=gg@gg-voice.service
+Wants=gg@gg-voice.service
 After=gg@gg-voice.service network.target
 
 [Service]

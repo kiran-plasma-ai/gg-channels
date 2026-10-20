@@ -1,7 +1,7 @@
 [Unit]
 Description=gg-channels Telegram Bot (Docent)
 # Start after the tmux session is ready
-Requires=gg@gg-docent.service
+Wants=gg@gg-docent.service
 After=gg@gg-docent.service network.target
 
 [Service]
