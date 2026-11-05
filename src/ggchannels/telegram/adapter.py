@@ -37,7 +37,13 @@ from telegram import (
     InlineKeyboardMarkup,
     Update,
 )
-from telegram.error import Conflict, TimedOut
+from telegram.error import (
+    BadRequest,
+    Conflict,
+    NetworkError,
+    TelegramError,
+    TimedOut,
+)
 from telegram.ext import (
     Application,
     CallbackContext,
@@ -106,6 +112,27 @@ def _configure_logging() -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("telegram").setLevel(logging.WARNING)
     logging.getLogger("libtmux").setLevel(logging.WARNING)
+
+
+def _log_polling_error(error: TelegramError) -> None:
+    """Log a getUpdates failure instead of PTB's per-retry traceback.
+
+    The updater retries TelegramErrors forever with exponential backoff, so a
+    burst of Telegram-side 502s (``NetworkError: Bad Gateway``) recovers on its
+    own. PTB's default callback logs every attempt at ERROR with a full
+    traceback, turning that recovery into pages of log noise. Transient
+    network failures get one line; anything actionable (a ``BadRequest`` or a
+    second poller causing ``Conflict``) keeps its traceback.
+
+    ``TimedOut`` and ``RetryAfter`` never reach this callback: PTB's retry loop
+    handles both before invoking ``on_err_cb``.
+    """
+    # BadRequest subclasses NetworkError, but it means our request was wrong,
+    # not that the network failed, so it must stay visible as an error.
+    if isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+        logger.warning("Telegram polling error (retrying): %s", error)
+    else:
+        logger.error("Telegram polling error (retrying): %s", error, exc_info=error)
 
 
 # ---------------------------------------------------------------------------
@@ -2717,7 +2744,9 @@ class TelegramAdapter:
             # have accumulated while the adapter was down.
             await self.bot.delete_webhook(drop_pending_updates=True)
             assert self.app.updater is not None  # start() initializes the updater
-            await self.app.updater.start_polling(drop_pending_updates=True)
+            await self.app.updater.start_polling(
+                drop_pending_updates=True, error_callback=_log_polling_error
+            )
         except Conflict as e:
             logger.error("=" * 60)
             logger.error("TELEGRAM BOT CONFLICT ERROR")

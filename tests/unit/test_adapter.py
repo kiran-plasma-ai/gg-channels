@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import time
+from contextlib import suppress
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from telegram.error import BadRequest, Conflict, NetworkError
 
 import ggchannels.telegram.adapter as adapter_module
 from ggchannels.core import AgentState
@@ -2408,3 +2412,91 @@ class TestSeedWatermarkIsPerChat:
         await adapter._seed_dedup(chat)
 
         assert seeded == [], "another chat's delivery swallowed this chat's answer"
+
+
+class TestPollingErrorCallback:
+    """Transient getUpdates failures must not print per-retry tracebacks.
+
+    Regression (observed live): a Telegram-side 502 burst made PTB's default
+    updater callback log ``NetworkError: Bad Gateway`` with a full traceback
+    on every retry, although the retry loop recovered on its own.
+    """
+
+    def test_network_error_logs_one_warning_without_traceback(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="ggchannels.telegram.adapter"):
+            adapter_module._log_polling_error(NetworkError("Bad Gateway"))
+
+        assert len(caplog.records) == 1
+        record = caplog.records[0]
+        assert record.levelno == logging.WARNING
+        assert "Bad Gateway" in record.getMessage()
+        assert record.exc_info is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            Conflict("terminated by other getUpdates request"),
+            # BadRequest subclasses NetworkError but is not transient.
+            BadRequest("Bad Request: invalid offset"),
+        ],
+    )
+    def test_actionable_error_keeps_traceback(self, caplog, error):
+        with caplog.at_level(logging.ERROR, logger="ggchannels.telegram.adapter"):
+            adapter_module._log_polling_error(error)
+
+        assert len(caplog.records) == 1
+        record = caplog.records[0]
+        assert record.levelno == logging.ERROR
+        assert record.exc_info is not None
+
+    @pytest.mark.asyncio
+    async def test_start_installs_the_callback(self, adapter_fixture):
+        adapter, _ = adapter_fixture
+        updater = MagicMock()
+        updater.start_polling = AsyncMock()
+        app = MagicMock()
+        app.initialize = AsyncMock()
+        app.start = AsyncMock()
+        app.updater = updater
+        app.post_init = None
+        builder = MagicMock()
+        for name in (
+            "token",
+            "connect_timeout",
+            "read_timeout",
+            "write_timeout",
+            "get_updates_connect_timeout",
+            "get_updates_read_timeout",
+            "pool_timeout",
+            "concurrent_updates",
+            "post_init",
+        ):
+            getattr(builder, name).return_value = builder
+        builder.build.return_value = app
+        bot = MagicMock()
+        bot.delete_webhook = AsyncMock()
+
+        with (
+            patch(
+                "ggchannels.telegram.adapter.Application.builder",
+                return_value=builder,
+            ),
+            patch("ggchannels.telegram.adapter.Bot", return_value=bot),
+            patch.object(adapter_module.TelegramAdapter, "_poll_loop", new=AsyncMock()),
+            patch.object(
+                adapter_module.TelegramAdapter, "_restore_sessions", new=AsyncMock()
+            ),
+        ):
+            await adapter.start()
+
+        updater.start_polling.assert_awaited_once_with(
+            drop_pending_updates=True,
+            error_callback=adapter_module._log_polling_error,
+        )
+
+        adapter._polling = False
+        for task in (adapter._poll_task, adapter._restore_task):
+            assert task is not None
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
