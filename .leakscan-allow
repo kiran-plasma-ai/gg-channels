@@ -1,0 +1,25 @@
+# Reviewed false positives for leak-scan.sh (see github-manager/scripts/leak-scan.sh).
+# tests/unit/test_formatters.py is the secret-REDACTION test suite: every token-shaped
+# string in it is a synthetic fixture the formatter must redact (AWS's documented
+# example key, fake xoxb/ghp strings, PEM headers). Not real credentials.
+tests/unit/test_formatters\.py:
+# src redaction/scanner code mentions the words password/secret/.htpasswd because
+# redacting them is its job.
+src/ggchannels/core/formatters\.py:
+src/ggchannels/core/file_scanner\.py:
+# Tests exercising path-traversal and redaction behavior.
+tests/unit/test_adapter\.py:.*passwd
+tests/unit/test_file_scanner\.py:
+tests/unit/test_file_uploader\.py:
+# systemd unit cross-references (Wants=gg@gg-voice.service) match the e-mail regex.
+(Wants|After)=gg@
+sandbox-docent\.conf\.example:
+REGISTRY\.md:.*gg@
+# "gateway" in comments/docstrings refers to the deploy host generically.
+scripts/compare_wire_telegram\.py:
+scripts/monitor_wire\.py:
+src/ggchannels/telegram/adapter\.py:
+# Makefile comments about excluding secrets from sync.
+Makefile:.*secrets and local config
+# This file itself.
+^\.leakscan-allow:
