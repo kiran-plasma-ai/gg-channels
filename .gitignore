@@ -6,3 +6,8 @@ __pycache__/
 
 tasks/
 uv.lock
+
+# Private: real tokens and ops notes never ship (github-manager rule 3)
+config/.env
+AGENTS.md
+CONTINUATION.md
