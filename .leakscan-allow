@@ -19,7 +19,10 @@ REGISTRY\.md:.*gg@
 scripts/compare_wire_telegram\.py:
 scripts/monitor_wire\.py:
 src/ggchannels/telegram/adapter\.py:
-# Makefile comments about excluding secrets from sync.
-Makefile:.*secrets and local config
+# Makefile deploy targets use the generic GATEWAY_HOST variable (default alias "gateway");
+# no user, domain, or path is hardcoded anymore.
+^Makefile:
+# README describes the secret-redaction feature.
+^README\.md:.*[Ss]ecret
 # This file itself.
 ^\.leakscan-allow:
