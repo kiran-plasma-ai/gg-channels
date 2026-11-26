@@ -5,6 +5,11 @@ Wants=gg@gg-voice.service
 After=gg@gg-voice.service network-online.target
 Wants=network-online.target
 
+# No start rate limit: Restart=always must survive the brief window
+# where the venv binary is missing during a package reinstall
+# (203/EXEC); start-limit-hit turned that into permanent downtime.
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 WorkingDirectory=%h/gg-channels
@@ -13,8 +18,6 @@ EnvironmentFile=%h/gg-channels/config/.env
 ExecStart=%h/gg-channels/.venv/bin/gg-voice
 Restart=on-failure
 RestartSec=5
-StartLimitInterval=60
-StartLimitBurst=3
 
 [Install]
 WantedBy=default.target

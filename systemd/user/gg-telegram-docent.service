@@ -4,6 +4,11 @@ Description=gg-channels Telegram Bot (Docent)
 Wants=gg@gg-docent.service
 After=gg@gg-docent.service network.target
 
+# No start rate limit: Restart=always must survive the brief window
+# where the venv binary is missing during a package reinstall
+# (203/EXEC); start-limit-hit turned that into permanent downtime.
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 WorkingDirectory=%h/gg-channels
@@ -14,8 +19,6 @@ ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_DOCENT_TOKEN} --proj
 # Always restart to handle tmux session restarts
 Restart=always
 RestartSec=5
-StartLimitInterval=60
-StartLimitBurst=3
 
 [Install]
 WantedBy=default.target
