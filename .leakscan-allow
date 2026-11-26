@@ -24,5 +24,8 @@ src/ggchannels/telegram/adapter\.py:
 ^Makefile:
 # README describes the secret-redaction feature.
 ^README\.md:.*[Ss]ecret
+# .repobeagleignore lists RepoBeagle rule NAMES (e.g. "Hardcoded secret: …") with
+# review reasons; it contains no credential material.
+^\.repobeagleignore:
 # This file itself.
 ^\.leakscan-allow:
