@@ -1,0 +1,9 @@
+# Reviewed RepoBeagle false positives. One rule per line. Matching is by
+# finding title (or its pre-colon prefix); RepoBeagle has no path scope, so
+# each reason names the reviewed files where the rule fires.
+
+GuardDog pypi package: threat-filesystem-read  # protective upload and file-listing code enforces a sensitive-name denylist plus a path-traversal guard (src/ggchannels/core/file_scanner.py, src/ggchannels/telegram/adapter.py); tests/unit/test_adapter.py and tests/unit/test_file_scanner.py assert the blocking. It never reads those files.
+Bandit B108: hardcoded_tmp_directory  # fake /tmp transcript paths in tests/unit/test_model_switch.py and tests/unit/test_omp_reader.py; passed to mocked resolvers, never opened or created.
+Hardcoded secret: private-key  # synthetic PEM blocks in tests/unit/test_formatters.py redaction fixtures; not a real key.
+Hardcoded secret: gcp-api-key  # synthetic redaction fixture in tests/unit/test_formatters.py; not a live key.
+Hardcoded secret: generic-api-key  # synthetic redaction fixtures in tests/unit/test_formatters.py; not live credentials.

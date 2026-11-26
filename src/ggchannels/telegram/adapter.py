@@ -2142,9 +2142,10 @@ async def _health_handler(
 
 
 async def _start_health_server() -> asyncio.Server:
-    """Start the TCP health server."""
-    server = await asyncio.start_server(_health_handler, "0.0.0.0", HEALTH_PORT)
-    logger.info(f"Health endpoint listening on :{HEALTH_PORT}/health")
+    """Start the TCP health server, loopback-only unless configured otherwise."""
+    host = os.environ.get("GG_TELEGRAM_HEALTH_HOST", "127.0.0.1")
+    server = await asyncio.start_server(_health_handler, host, HEALTH_PORT)
+    logger.info(f"Health endpoint listening on {host}:{HEALTH_PORT}/health")
     return server
 
 

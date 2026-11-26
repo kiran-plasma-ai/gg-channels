@@ -470,7 +470,9 @@ def main() -> None:
     static_dir = Path(__file__).parent / "static"
     app.mount("/ui", StaticFiles(directory=str(static_dir), html=True), name="static")
 
-    uvicorn.run(app, host="0.0.0.0", port=VOICE_PORT, lifespan="off")
+    # Loopback by default: the socket has no authentication.
+    host = os.environ.get("GG_VOICE_HOST", "127.0.0.1")
+    uvicorn.run(app, host=host, port=VOICE_PORT, lifespan="off")
 
 
 if __name__ == "__main__":

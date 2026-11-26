@@ -27,13 +27,24 @@ uv sync
 # run the bot against your own bot token (from @BotFather)
 uv run python -m ggchannels.telegram --token YOUR_BOT_TOKEN --project myproject
 
-# or the voice WebSocket server
-uv run uvicorn ggchannels.voice.server:app --port 3456
+# or the voice WebSocket + web UI server
+uv run gg-voice
 ```
 
 Or via systemd user units (see [`systemd/user/`](systemd/user/)):
 `systemctl --user start gg-telegram`. Copy `config/.env.example` to `config/.env` and fill
 in your token — the units read it via `EnvironmentFile`; tokens are never committed.
+
+### Network exposure
+
+Both servers bind loopback by default: the Telegram health endpoint on
+`127.0.0.1:8080` (`GG_TELEGRAM_HEALTH_HOST`, `GG_TELEGRAM_HEALTH_PORT`) and the voice
+server on `127.0.0.1:3456` (`GG_VOICE_HOST`, `GG_VOICE_PORT`).
+
+For LAN or phone access, opt in explicitly: `GG_VOICE_HOST=0.0.0.0 uv run gg-voice`.
+The voice socket has **no authentication**, so only expose it on a trusted network or
+behind an authenticating reverse proxy. Remote health probes require the same opt-in via
+`GG_TELEGRAM_HEALTH_HOST=0.0.0.0`; the payload exposes bot state, not credentials.
 
 ## Telegram adapter features
 
@@ -45,8 +56,9 @@ in your token — the units read it via `EnvironmentFile`; tokens are never comm
   `tests/unit/test_formatters.py` for the fixture catalog)
 - Rate limiting (2 s per chat) and per-chat concurrency
 - File uploads: documents and photos saved into the project directory (traversal-safe)
-- Production-hardened: startup retry, graceful shutdown, health endpoint (`:8080/health`),
-  generous PTB timeouts, concurrent updates, global error handler
+- Production-hardened: startup retry, graceful shutdown, health endpoint
+  (`127.0.0.1:8080/health` by default), generous PTB timeouts, concurrent updates,
+  global error handler
 
 ## Voice server features
 

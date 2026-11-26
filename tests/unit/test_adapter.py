@@ -2414,6 +2414,36 @@ class TestSeedWatermarkIsPerChat:
         assert seeded == [], "another chat's delivery swallowed this chat's answer"
 
 
+class TestHealthServerBind:
+    """The health endpoint exposes bot state, so it must stay on loopback by default."""
+
+    @pytest.mark.asyncio
+    async def test_binds_loopback_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("GG_TELEGRAM_HEALTH_HOST", raising=False)
+        monkeypatch.setattr(adapter_module, "HEALTH_PORT", 0)
+        server = await adapter_module._start_health_server()
+        try:
+            assert server.sockets[0].getsockname()[0] == "127.0.0.1"
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_host_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        all_interfaces = "0.0.0.0"  # nosec B104 — asserts pass-through without binding
+        monkeypatch.setenv("GG_TELEGRAM_HEALTH_HOST", all_interfaces)
+        seen: dict[str, object] = {}
+        sentinel = object()
+
+        async def fake_start_server(handler: object, host: str, port: int) -> object:
+            seen.update(host=host, port=port)
+            return sentinel
+
+        monkeypatch.setattr(adapter_module.asyncio, "start_server", fake_start_server)
+        assert await adapter_module._start_health_server() is sentinel
+        assert seen["host"] == all_interfaces
+
+
 class TestPollingErrorCallback:
     """Transient getUpdates failures must not print per-retry tracebacks.
 
