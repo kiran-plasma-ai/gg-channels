@@ -22,6 +22,12 @@ def test_agent_conf_does_not_pin_the_agent() -> None:
     assert "kimi-cli" not in content, "agent.conf must not use old kimi-cli"
 
 
+def test_gg_core_owns_the_session_unit() -> None:
+    """gg-core owns gg@.service; a stale copy here would clobber it on deploy."""
+    repo_root = Path(__file__).parent.parent.parent
+    assert not (repo_root / "systemd" / "user" / "gg@.service").exists()
+
+
 def test_sandbox_template_wraps_instead_of_pinning_the_agent() -> None:
     """The sandbox must wrap agent.conf, not replace it with a pinned agent."""
     repo_root = Path(__file__).parent.parent.parent

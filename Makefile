@@ -179,6 +179,7 @@ deploy: quality
 	@$(GATEWAY_SSH) 'cd $(GATEWAY_DIR) && rm -rf ggchannels && uv sync --reinstall-package gg-core 2>&1 | tail -5 && uv pip install -e . >/dev/null'
 	@echo ""
 	@echo "[7/8] Installing systemd services on gateway..."
+	@echo "  (bot/voice units only; gg@.service is installed by gg-core)"
 	@$(GATEWAY_SSH) 'mkdir -p ~/.config/systemd/user && cp $(GATEWAY_DIR)/systemd/user/*.service ~/.config/systemd/user/ 2>/dev/null || true && cp -r $(GATEWAY_DIR)/systemd/user/*.service.d ~/.config/systemd/user/ 2>/dev/null || true && systemctl --user daemon-reload'
 	@echo ""
 	@echo "[8/9] Restarting services..."
