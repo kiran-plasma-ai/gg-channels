@@ -3741,6 +3741,9 @@ class TelegramAdapter:
                             chat.typing_start = None
                             chat.outgoing_retries = 0
                             chat.outgoing_text = None
+                            # messages_sent gates session restore on the next
+                            # start, so losing it hides a live conversation.
+                            self._save_chats()
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:
@@ -3806,6 +3809,7 @@ class TelegramAdapter:
                         chat.typing_start = None
                         chat.outgoing_retries = 0
                         chat.outgoing_question = None
+                        self._save_chats()
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:

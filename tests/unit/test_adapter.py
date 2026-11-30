@@ -992,6 +992,37 @@ class TestJcodePollDelivery:
         assert all(len(call.kwargs["text"]) <= 3900 for call in calls)
         assert "line 0119" in calls[-1].kwargs["text"]
 
+    @pytest.mark.asyncio
+    async def test_delivery_persists_message_count(self, adapter_fixture, monkeypatch):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.json"
+        session.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(
+            adapter_module,
+            "_structured_transcript",
+            lambda project, agent=None: (session, "jcode-session"),
+        )
+        monkeypatch.setattr(
+            adapter_module, "_jcode_messages", lambda path: self._messages("Done.")
+        )
+        monkeypatch.setattr(
+            adapter_module,
+            "_detect_wire_state",
+            lambda project, agent=None: AgentState.IDLE,
+        )
+        adapter_module._jcode_readers.clear()
+
+        chat = adapter.get_chat(123)
+        chat.project = "proj"
+        chat.agent = "jcode"
+        chat.last_message = 0
+
+        await adapter._poll_chat(123)
+
+        assert chat.messages_sent == 1
+        saved = json.loads(adapter._state_file.read_text(encoding="utf-8"))
+        assert saved[0]["messages_sent"] == 1
+
 
 class TestPollChatQueue:
     """Test that _poll_chat queues wire text/questions across rate-limited polls."""
