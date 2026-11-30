@@ -3,8 +3,14 @@
 #
 # The agent runs inside bubblewrap: system files are read-only, /tmp is a
 # tmpfs, and only the project directory is writable outside of the agent's
-# own state. omp keeps credentials, the model registry, caches and session
-# transcripts in ~/.omp, and shared skills live in ~/.agents.
+# own state.
+#
+# NOTE: this drop-in sets AGENT_CMD itself, so it pins the agent for this
+# project: gg-core's per-start agent.conf is overridden and the session
+# marker records whatever gg *asked for*, not what runs. Edit the command
+# here to switch agents (and bind that agent's state/credential dirs).
+# jcode: ~/.jcode (sessions/state) + ~/.config/jcode (credentials);
+# omp: ~/.omp. Shared skills live in ~/.agents.
 #
 # Requirements: bubblewrap (bwrap) must be installed
 #
@@ -28,10 +34,12 @@ Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --tmpfs /tmp \
   --bind %h/gg-docent %h/gg-docent \
   --bind-try %h/.local %h/.local \
+  --bind-try %h/.jcode %h/.jcode \
+  --bind-try %h/.config/jcode %h/.config/jcode \
   --bind-try %h/.omp %h/.omp \
   --bind-try %h/.agents %h/.agents \
   --chdir %h/gg-docent \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.local/bin/omp -c 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
+  %h/.local/bin/jcode --no-update 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
