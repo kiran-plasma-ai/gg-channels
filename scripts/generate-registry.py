@@ -182,13 +182,19 @@ def generate_registry() -> str:
             output.append(f"**{cat}**: `{'`, `'.join(items)}`\n")
             output.append("\n")
 
+    known = {name for items in categories.values() for name in items}
+    other = [name for name in re_exports if name not in known]
+    if other:
+        output.append(f"**Other**: `{'`, `'.join(other)}`\n")
+        output.append("\n")
+
     output.append("## Adapters\n")
     output.append("\n")
 
     adapters = {
         "Telegram": {
             "file": ROOT_DIR / "src" / "ggchannels" / "telegram" / "adapter.py",
-            "desc": "Connects Telegram chats to GitGantt sessions. Polls tmux at configurable intervals, extracts agent output, sends to Telegram.",
+            "desc": "Connects Telegram chats to GitGantt sessions. Polls structured transcripts (kimi wire, omp/jcode sessions) and falls back to the tmux pane, then sends to Telegram.",
             "config": [
                 ("poll_interval", "3.0", "Seconds between polls"),
                 ("cold_start_delay", "15.0", "Skip polls on startup"),
@@ -241,7 +247,7 @@ def generate_registry() -> str:
     output.append("## File Structure\n")
     output.append("\n")
     output.append("```\n")
-    output.append("gg-channels/\n")
+    output.append("src/ggchannels/\n")
 
     src_dir = ROOT_DIR / "src" / "ggchannels"
     dirs_shown: set[str] = set()
@@ -264,6 +270,65 @@ def generate_registry() -> str:
         output.append(f"{indent}{parts[-1]}\n")
 
     output.append("```\n")
+    output.append("\n")
+
+    output.append("## Systemd Deployment\n")
+    output.append("\n")
+    output.append(
+        "Bot and voice units live here; `gg@.service` (the tmux session unit) is\n"
+        "installed by gg-core and must not be copied from this repository. Upstream\n"
+        "units are declarative, so systemd pulls them in via `Requires=`/`After=`:\n"
+    )
+    output.append("\n")
+    output.append("```\n")
+    output.append("gg-telegram.service        ──Requires──► gg@gg-voice.service\n")
+    output.append("gg-voice.service           ──Requires──► gg@gg-voice.service\n")
+    output.append("gg-telegram-docent.service ──Requires──► gg@gg-docent.service\n")
+    output.append("\n")
+    output.append(
+        "gg@<project>.service runs the tmux session + agent; gg-core installs it.\n"
+    )
+    output.append("```\n")
+    output.append("\n")
+    output.append("```bash\n")
+    output.append("make install          # bots + voice + gg-core wrapper\n")
+    output.append("make deploy           # quality gate, rsync, reinstall, restart\n")
+    output.append("```\n")
+    output.append("\n")
+    output.append(
+        "Each unit sets `TimeoutStopSec=20` so the adapter's bounded shutdown can\n"
+        "drain before systemd escalates to SIGKILL.\n"
+    )
+    output.append("\n")
+
+    output.append("## Security\n")
+    output.append("\n")
+    output.append(
+        "Both servers bind loopback by default (`GG_TELEGRAM_HEALTH_HOST`,\n"
+        "`GG_VOICE_HOST`); the voice socket has no authentication, so expose it only\n"
+        "on a trusted network or behind an authenticating proxy. Tokens come from\n"
+        "`config/.env` via `EnvironmentFile` and are never committed.\n"
+    )
+    output.append("\n")
+    output.append("### Sandboxing\n")
+    output.append("\n")
+    output.append(
+        "Agents can run inside bubblewrap (`bwrap`): system paths read-only, `/tmp` a\n"
+        "tmpfs, only the project and the agent's own state writable.\n"
+    )
+    output.append("\n")
+    output.append("| Feature | Status |\n")
+    output.append("|---------|--------|\n")
+    output.append("| Filesystem isolation | Restricted to the project directory |\n")
+    output.append("| Network access | Allowed (required for APIs) |\n")
+    output.append("| System modifications | Blocked |\n")
+    output.append("| Cross-project access | Blocked |\n")
+    output.append("\n")
+    output.append(
+        "A sandbox drop-in sets `AGENT_CMD_WRAPPER` (not `AGENT_CMD`), so gg-core's\n"
+        "per-session command with its model flag and `--resume <id>` still runs inside\n"
+        "the sandbox. See `systemd/user/gg@.service.d/sandbox-*.conf.example`.\n"
+    )
     output.append("\n")
 
     output.append("---\n")
@@ -291,6 +356,17 @@ def main() -> int:
         content = generate_registry()
 
         output_path = ROOT_DIR / "REGISTRY.md"
+        if args.check:
+            current = output_path.read_text() if output_path.exists() else ""
+            if current != content:
+                print(
+                    "ERROR: REGISTRY.md is stale; run scripts/generate-registry.py",
+                    file=sys.stderr,
+                )
+                return 1
+            print("REGISTRY.md is up to date")
+            return 0
+
         output_path.write_text(content)
 
         print(f"Registry generated at {output_path}")
@@ -300,14 +376,6 @@ def main() -> int:
             re_exports = get_re_exports()
             print(f"  Found {len(modules)} modules")
             print(f"  Found {len(re_exports)} re-exports from gg-core")
-
-        if args.check:
-            print("Running validation checks...")
-            modules = get_modules()
-            if not modules:
-                print("ERROR: No modules found")
-                return 1
-            print("Validation passed!")
 
         return 0
 

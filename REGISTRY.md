@@ -8,6 +8,8 @@ Complete architecture overview of gg-channels - Telegram and Voice adapters for 
 
 | Module | Layer | Purpose |
 |--------|-------|--------|
+| file_scanner | Core | File upload scanner for Telegram bot uploads. |
+| file_uploader | Core | File upload detector and sender for agent-generated files. |
 | formatters | Core | Output formatters for different channels. |
 | tmux | Core | Tmux utilities for gg-channels. |
 | adapter | Telegram | Telegram bot adapter. |
@@ -24,21 +26,21 @@ These are re-exported from `ggchannels.core` for convenience:
 **Tmux utilities (raw)**: `capture_pane`, `get_pane`, `send_keys`
 
 **Tmux wrappers (error-handling)**: `capture_tmux`, `send_to_tmux`
-- Always target window 0 (agent window) to isolate from auxiliary windows
 
 **Cleaning types**: `AgentState`, `CleanedLine`, `LineType`
+
+**Other**: `recorded_agent`, `resolve_agent`, `validate_project`, `window_agent_hint`, `SessionError`, `SessionExists`, `list_sessions`, `start_session`, `TOOL_INDICATORS`, `get_latest_response`, `detect_state`, `detect_quota_error`, `get_project_path`, `send_key_tmux`, `strip_ansi`, `tmux_session_exists`, `format_for_telegram`, `format_for_voice`, `format_status`, `Deduplicator`, `get_dedup`, `ScanError`, `scan_directory`, `scan_file`, `detect_created_files`, `format_file_list`
 
 ## Adapters
 
 ### Telegram
 
-Connects Telegram chats to GitGantt sessions. Polls tmux at configurable intervals, extracts agent output, sends to Telegram.
+Connects Telegram chats to GitGantt sessions. Polls structured transcripts (kimi wire, omp/jcode sessions) and falls back to the tmux pane, then sends to Telegram.
 
 | Config | Default | Description |
 |--------|---------|------------|
 | poll_interval | 3.0 | Seconds between polls |
 | cold_start_delay | 15.0 | Skip polls on startup |
-| capture_lines | 1000 | Lines captured per poll (large window prevents typing leaks) |
 
 ### Voice
 
@@ -52,6 +54,7 @@ FastAPI WebSocket server for real-time GitGantt interaction. Waits for agent idl
 ## Dependencies
 
 ```
+gg-channels: gg-core>=0.2.0
 gg-channels: libtmux>=0.50.0
 gg-channels: python-telegram-bot>=20.0
 gg-channels: fastapi
@@ -62,58 +65,62 @@ gg-channels: uvicorn
 ## File Structure
 
 ```
-gg-channels/
+src/ggchannels/
   core/
+    file_scanner.py
+    file_uploader.py
     formatters.py
     tmux.py
   telegram/
     adapter.py
   voice/
     server.py
-  systemd/user/
-    gg-voice.service
-    gg-telegram.service
-    gg-telegram-docent.service
-    gg@.service.d/
-      sandbox-docent.conf.example
-      sandbox.conf.template
 ```
 
 ## Systemd Deployment
 
-Services depend on gg-core tmux sessions via systemd dependencies:
+Bot and voice units live here; `gg@.service` (the tmux session unit) is
+installed by gg-core and must not be copied from this repository. Upstream
+units are declarative, so systemd pulls them in via `Requires=`/`After=`:
 
 ```
-gg-voice.service ──Requires──┬──► gg@gg-voice.service (tmux + agent)
-                             │
-gg-telegram.service ──Requires──┘
-```
+gg-telegram.service        ──Requires──► gg@gg-voice.service
+gg-voice.service           ──Requires──► gg@gg-voice.service
+gg-telegram-docent.service ──Requires──► gg@gg-docent.service
 
-### Quick Start
+gg@<project>.service runs the tmux session + agent; gg-core installs it.
+```
 
 ```bash
-# Copy services
-cp systemd/user/*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-
-# Start (auto-creates tmux sessions)
-systemctl --user start gg-voice gg-telegram
+make install          # bots + voice + gg-core wrapper
+make deploy           # quality gate, rsync, reinstall, restart
 ```
+
+Each unit sets `TimeoutStopSec=20` so the adapter's bounded shutdown can
+drain before systemd escalates to SIGKILL.
 
 ## Security
 
+Both servers bind loopback by default (`GG_TELEGRAM_HEALTH_HOST`,
+`GG_VOICE_HOST`); the voice socket has no authentication, so expose it only
+on a trusted network or behind an authenticating proxy. Tokens come from
+`config/.env` via `EnvironmentFile` and are never committed.
+
 ### Sandboxing
 
-Production deployments can use bubblewrap (bwrap) to sandbox AI agents:
+Agents can run inside bubblewrap (`bwrap`): system paths read-only, `/tmp` a
+tmpfs, only the project and the agent's own state writable.
 
 | Feature | Status |
 |---------|--------|
-| Filesystem isolation | ✅ Restricted to project directory |
-| Network access | ✅ Allowed (required for APIs) |
-| System modifications | ❌ Blocked |
-| Cross-project access | ❌ Blocked |
+| Filesystem isolation | Restricted to the project directory |
+| Network access | Allowed (required for APIs) |
+| System modifications | Blocked |
+| Cross-project access | Blocked |
 
-See `systemd/user/gg@.service.d/sandbox-*.conf` for examples.
+A sandbox drop-in sets `AGENT_CMD_WRAPPER` (not `AGENT_CMD`), so gg-core's
+per-session command with its model flag and `--resume <id>` still runs inside
+the sandbox. See `systemd/user/gg@.service.d/sandbox-*.conf.example`.
 
 ---
 
