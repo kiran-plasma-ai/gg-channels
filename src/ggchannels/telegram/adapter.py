@@ -813,6 +813,12 @@ def _detect_provider_errors_for(
                 logger.debug("unhandled omp failed turn: message=%r", omp_message[:200])
             return None, None
 
+        if kind == "jcode-session":
+            # jcode's checkpoint statuses (Crashed/Error/RateLimited) carry no
+            # turn timestamp, so they cannot be matched to the pending message;
+            # fall back to the pane's quota scan for this agent.
+            return detect_quota_error(_tail_since_last_input(full_lines or [])), None
+
         reader = _get_wire_quota_reader(transcript_path, scope)
         err = reader.read_new_failed_error(after_ms=since_ms)
         if err:
@@ -909,8 +915,13 @@ def _detect_wire_state(project: str, agent: str | None = None) -> AgentState:
         try:
             if kind == "omp-session":
                 working = _get_omp_state_reader(transcript_path).is_working()
-            else:
+            elif kind == "kimi-wire":
                 working = _get_wire_state_reader(transcript_path).is_working()
+            else:
+                # jcode's journal is batch-flushed (up to ~1 min after a turn),
+                # so transcript state lags badly; the pane is real-time. Use
+                # gg-core's pane-based detection below.
+                return detect_state(project)
             return AgentState.WORKING if working else AgentState.IDLE
         except Exception:
             pass
@@ -1305,6 +1316,215 @@ def _get_omp_error_reader(session_path: Path, scope: str = "") -> OmpTailReader:
     return _omp_error_readers[key]
 
 
+# ---------------------------------------------------------------------------
+# jcode sessions — checkpoint JSON + journal JSONL
+# ---------------------------------------------------------------------------
+
+
+def _jcode_messages(session_path: Path) -> list[dict]:
+    """Merged checkpoint+journal messages for a jcode session.
+
+    Thin wrapper over gg-core (which merges the snapshot with the journal's
+    ``append_messages`` deltas and caches by file stat) so tests can substitute
+    a conversation without touching the on-disk store.
+    """
+    from gg_core.core.jcode import read_jcode_messages
+
+    return read_jcode_messages(session_path)  # type: ignore[no-any-return]
+
+
+class JcodeTailReader:
+    """Delivery reader for jcode checkpoint + journal sessions.
+
+    jcode persists a checkpoint JSON (snapshot: ``messages``) and a journal
+    JSONL of ``append_messages`` deltas. gg-core merges them, so this reader
+    only adds what the bot needs: per-turn selection and message-id dedup
+    across polls.
+
+    Only assistant ``text`` blocks are forwarded. A message that still carries
+    a ``tool_use`` block is narration toward a tool call, not the turn's answer
+    (the same rule as gg-core's ``extract_jcode_text``), so it is skipped until
+    the final text row lands.
+    """
+
+    def __init__(self, session_path: Path) -> None:
+        self.session_path = session_path
+        self._returned_keys: set[str] = set()
+
+    @staticmethod
+    def _is_real_user(message: dict) -> bool:
+        """True for a real user prompt (not injected context or a tool result)."""
+        if message.get("role") != "user":
+            return False
+        if message.get("display_role") in (
+            "system",
+            "background_task",
+            "file_activity",
+        ):
+            return False
+        blocks = message.get("content")
+        if not isinstance(blocks, list):
+            return False
+        if any(
+            isinstance(block, dict) and block.get("type") == "tool_result"
+            for block in blocks
+        ):
+            return False
+        return any(
+            isinstance(block, dict) and block.get("type") == "text" for block in blocks
+        )
+
+    @staticmethod
+    def _wants_tool(message: dict) -> bool:
+        blocks = message.get("content")
+        if not isinstance(blocks, list):
+            return False
+        return any(
+            isinstance(block, dict) and block.get("type") == "tool_use"
+            for block in blocks
+        )
+
+    @staticmethod
+    def _assistant_text(message: dict) -> list[str]:
+        blocks = message.get("content")
+        if not isinstance(blocks, list):
+            return []
+        return [
+            str(block.get("text"))
+            for block in blocks
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and block.get("text")
+        ]
+
+    @staticmethod
+    def _message_key(message: dict, text: list[str]) -> str:
+        message_id = str(message.get("id") or "")
+        if message_id:
+            return f"id:{message_id}"
+        return f"hash:{hashlib.sha256(''.join(text).encode()).hexdigest()[:16]}"
+
+    def _collect_new_text(self, messages: list[dict]) -> list[str]:
+        collected: list[str] = []
+        for message in messages:
+            if message.get("role") != "assistant" or self._wants_tool(message):
+                continue
+            text = self._assistant_text(message)
+            if not text:
+                continue
+            key = self._message_key(message, text)
+            if key in self._returned_keys:
+                continue
+            self._returned_keys.add(key)
+            collected.extend(text)
+        return collected
+
+    def read(self) -> list[str]:
+        """New assistant text from the current (last user) turn."""
+        messages = _jcode_messages(self.session_path)
+        last_user = -1
+        for index, message in enumerate(messages):
+            if self._is_real_user(message):
+                last_user = index
+        if last_user < 0:
+            # A compacted/restored conversation can start with assistant rows;
+            # deliver only the last answer instead of replaying history.
+            return self.read_latest()
+        return self._collect_new_text(messages[last_user:])
+
+    def read_latest(self) -> list[str]:
+        """Latest assistant answer regardless of turn boundaries."""
+        for message in reversed(_jcode_messages(self.session_path)):
+            if message.get("role") != "assistant" or self._wants_tool(message):
+                continue
+            text = self._assistant_text(message)
+            if text:
+                return text
+        return []
+
+    def is_working(self) -> bool:
+        """Transcript-implied state. Lags the journal batch flush; diagnostics only."""
+        try:
+            from gg_core.core.jcode import detect_jcode_state
+
+            state = detect_jcode_state(self.session_path)
+            return getattr(state, "value", "") == "working"
+        except Exception:
+            return False
+
+
+# Per-path readers (text reads keep their own dedup state per chat scope)
+_jcode_readers: dict[str, JcodeTailReader] = {}
+
+
+def _get_jcode_reader(session_path: Path, scope: str = "") -> JcodeTailReader:
+    """Get or create the text reader for a jcode session (see _dedup_key)."""
+    key = f"{session_path}|{scope}" if scope else str(session_path)
+    if key not in _jcode_readers:
+        _jcode_readers[key] = JcodeTailReader(session_path)
+    return _jcode_readers[key]
+
+
+def _make_state_reader(kind: str, path: Path) -> Any:
+    """Fresh reader with an ``is_working`` method for diagnostics."""
+    if kind == "omp-session":
+        return OmpTailReader(path)
+    if kind == "jcode-session":
+        return JcodeTailReader(path)
+    return WireTailStateReader(path)
+
+
+def _make_text_reader(kind: str, path: Path) -> Any:
+    """Fresh reader with ``read``/``read_latest`` methods for diagnostics."""
+    if kind == "omp-session":
+        return OmpTailReader(path)
+    if kind == "jcode-session":
+        return JcodeTailReader(path)
+    return WireTailReader(path)
+
+
+def _find_jcode_session_path_uncached(project: str) -> Path | None:
+    """Find the active jcode session checkpoint for a project.
+
+    Working-directory aware like the kimi/omp lookups: a tmux session may run
+    in a different tree than ``~/<project>`` (a sandbox bind mount, or a
+    gateway layout where the session name differs from the directory name).
+    """
+    from gg_core.core.jcode import find_jcode_session_path as _core_find
+
+    path: Path | None = _core_find(project)
+    if path is not None:
+        return path
+
+    cwd = get_project_path(project)
+    if cwd is None:
+        return None
+    return _core_find(project, working_dir=str(cwd))  # type: ignore[no-any-return]
+
+
+# Time-based cache for jcode session lookups: project -> (path, timestamp).
+# Short TTL: jcode writes a new checkpoint per session (start/resume/clear), so
+# a stale positive would keep the reader on a file that receives no new text.
+_jcode_session_cache: dict[str, tuple[Path | None, float]] = {}
+_JCODE_SESSION_CACHE_TTL = 5.0
+
+
+def _find_jcode_session_path_cached(project: str) -> Path | None:
+    """Cached version of _find_jcode_session_path_uncached."""
+    now = time.time()
+    if project in _jcode_session_cache:
+        path, cached_at = _jcode_session_cache[project]
+        if now - cached_at < _JCODE_SESSION_CACHE_TTL:
+            return path
+    path = _find_jcode_session_path_uncached(project)
+    _jcode_session_cache[project] = (path, now)
+    return path
+
+
+# Public name points to the cached version
+_find_jcode_session_path = _find_jcode_session_path_cached
+
+
 def _find_omp_session_path_uncached(project: str) -> Path | None:
     """Find the active omp session JSONL for a project.
 
@@ -1436,13 +1656,21 @@ def _resolve_agent(project: str) -> tuple[str, str]:
     try:
         candidates: list[tuple[float, str]] = []
         for agent_name, transcript in (
+            ("jcode", _find_jcode_session_path(project)),
             ("kimi", _find_kimi_wire_path(project)),
             ("omp", _find_omp_session_path(project)),
         ):
             if transcript is None:
                 continue
             try:
-                candidates.append((transcript.stat().st_mtime, agent_name))
+                mtimes = [transcript.stat().st_mtime]
+                if agent_name == "jcode":
+                    # The checkpoint is a periodic snapshot; the journal is
+                    # appended per message and is the real activity signal.
+                    journal = transcript.with_suffix(".journal.jsonl")
+                    with suppress(OSError):
+                        mtimes.append(journal.stat().st_mtime)
+                candidates.append((max(mtimes), agent_name))
             except OSError:
                 continue
         if candidates:
@@ -1469,7 +1697,8 @@ def _structured_transcript(
 ) -> tuple[Path | None, str]:
     """Return ``(path, kind)`` for a project's structured agent transcript.
 
-    ``kind`` is ``"omp-session"``, ``"kimi-wire"`` or ``"none"``.
+    ``kind`` is ``"jcode-session"``, ``"omp-session"``, ``"kimi-wire"`` or
+    ``"none"``.
 
     Selection follows the *live* evidence for the session (marker, window name,
     newest transcript) and never the caller's ``agent`` hint, which can be
@@ -1480,9 +1709,17 @@ def _structured_transcript(
     """
     resolved, source = _resolve_agent(project)
     preferred = resolved if source != "default" else (agent or resolved)
-    kinds = ("omp", "kimi") if preferred == "omp" else ("kimi", "omp")
-    for kind in kinds:
-        if kind == "omp":
+    order = {
+        "jcode": ("jcode", "omp", "kimi"),
+        "omp": ("omp", "jcode", "kimi"),
+        "kimi": ("kimi", "jcode", "omp"),
+    }.get(preferred, ("jcode", "omp", "kimi"))
+    for kind in order:
+        if kind == "jcode":
+            path = _find_jcode_session_path(project)
+            if path is not None:
+                return path, "jcode-session"
+        elif kind == "omp":
             path = _find_omp_session_path(project)
             if path is not None:
                 return path, "omp-session"
@@ -1499,6 +1736,8 @@ def _extract_transcript_text(
     """New assistant text for the current turn, from either transcript kind."""
     if kind == "omp-session":
         return _extract_omp_text(transcript_path, scope)
+    if kind == "jcode-session":
+        return _get_jcode_reader(transcript_path, scope).read()
     return _extract_kimi_wire_text(transcript_path, scope)
 
 
@@ -1508,6 +1747,8 @@ def _extract_transcript_text_latest(
     """Latest assistant text regardless of turn, from either transcript kind."""
     if kind == "omp-session":
         return _extract_omp_text_latest(transcript_path, scope)
+    if kind == "jcode-session":
+        return _get_jcode_reader(transcript_path, scope).read_latest()
     return _extract_kimi_wire_text_latest(transcript_path, scope)
 
 
@@ -1517,6 +1758,9 @@ def _extract_transcript_pending_question(
     """Pending question from either transcript kind."""
     if kind == "omp-session":
         return _extract_omp_pending_question(transcript_path, scope)
+    if kind == "jcode-session":
+        # jcode's TUI approvals are not machine-readable (same policy as dsh).
+        return None
     return _extract_kimi_wire_pending_question(transcript_path, scope)
 
 
@@ -1532,6 +1776,8 @@ def _get_transcript_question_option_label(
         return _get_omp_question_option_label(
             transcript_path, short_id, question_index, option_index
         )
+    if kind == "jcode-session":
+        return None
     return _get_question_option_label(
         transcript_path, short_id, question_index, option_index
     )
@@ -1560,11 +1806,13 @@ def _drop_transcript_caches(project: str, transcript_path: Path) -> None:
         _omp_readers,
         _omp_state_readers,
         _omp_error_readers,
+        _jcode_readers,
     ):
         for cache_key in [k for k in cache if k == key or k.startswith(prefix)]:
             cache.pop(cache_key, None)
     _wire_path_cache.pop(project, None)
     _omp_session_cache.pop(project, None)
+    _jcode_session_cache.pop(project, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1783,11 +2031,12 @@ def _current_model(project: str, agent: str) -> str | None:
 
     current: str | None = None
     if path is not None:
-        current = (
-            _omp_current_model(path)
-            if kind == "omp-session"
-            else _kimi_current_model_alias(path)
-        )
+        if kind == "omp-session":
+            current = _omp_current_model(path)
+        elif kind == "kimi-wire":
+            current = _kimi_current_model_alias(path)
+        # jcode: model/provider is launcher config, with no transcript switch
+        # event to read.
     if current is None and agent == "omp":
         return _agent_ui_model(project)
     return current
@@ -2293,7 +2542,7 @@ class ChatState:
 
     chat_id: int
     project: str = "gg-manager"
-    agent: str = "kimi"
+    agent: str = DEFAULT_AGENT
     last_capture_index: int = 0
     # Waiting state for extended typing indicator
     waiting_since: float | None = None
@@ -2393,7 +2642,7 @@ class ChatState:
         return cls(
             chat_id=int(data["chat_id"]),
             project=data.get("project", "gg-manager"),
-            agent=data.get("agent", "kimi"),
+            agent=data.get("agent", DEFAULT_AGENT),
             messages_sent=int(data.get("messages_sent", 0)),
             errors_seen=int(data.get("errors_seen", 0)),
             session_dead=bool(data.get("session_dead", False)),
@@ -4176,11 +4425,7 @@ class TelegramAdapter:
                 size = transcript_path.stat().st_size
                 lines.append(f"Transcript size: `{size:,} bytes`")
                 # Fresh state reader for diagnostics
-                state_reader = (
-                    OmpTailReader(transcript_path)
-                    if kind == "omp-session"
-                    else WireTailStateReader(transcript_path)
-                )
+                state_reader = _make_state_reader(kind, transcript_path)
                 is_working = await loop.run_in_executor(None, state_reader.is_working)
                 lines.append(
                     f"Transcript state: `{'WORKING' if is_working else 'IDLE'}`"
@@ -4194,11 +4439,7 @@ class TelegramAdapter:
         transcript_extracted: list[str] = []
         if transcript_path:
             try:
-                fresh_reader = (
-                    OmpTailReader(transcript_path)
-                    if kind == "omp-session"
-                    else WireTailReader(transcript_path)
-                )
+                fresh_reader = _make_text_reader(kind, transcript_path)
                 transcript_extracted = await loop.run_in_executor(
                     None, fresh_reader.read_latest
                 )

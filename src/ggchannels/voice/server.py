@@ -54,11 +54,12 @@ def _agent_for(project: str) -> str:
 def _latest_output(session: VoiceSession, full_lines: list[str]) -> list[str]:
     """Latest agent output for a session.
 
-    omp has no ``✨`` pane marker, so its tmux fallback would speak the user's
-    own echo and TUI chrome; read its structured transcript instead. Other
-    agents keep the existing pane-based extraction.
+    omp and jcode have no ``✨`` pane marker, so their tmux fallback would speak
+    the user's own echo and TUI chrome; read the structured transcript instead
+    (gg-core dispatches to the right reader). Other agents keep the existing
+    pane-based extraction.
     """
-    if session.agent == "omp":
+    if session.agent in ("omp", "jcode"):
         structured = get_latest_response(session.project, session.agent)
         if structured:
             return list(structured)

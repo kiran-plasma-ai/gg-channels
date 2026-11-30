@@ -2,11 +2,11 @@
 
 Two concerns live here:
 
-* Tests must not depend on the developer's real ``~/.omp`` session store: the
-  transcript dispatcher probes the omp session path before the kimi wire path,
-  so an actual ``~/<project>`` omp session would silently change what a test
-  exercises. ``_no_real_omp_sessions`` patches the lookup to ``None`` by
-  default; tests that cover omp patch it explicitly (overriding this fixture).
+* Tests must not depend on the developer's real ``~/.omp`` or ``~/.jcode``
+  session stores: the transcript dispatcher probes those paths, so an actual
+  ``~/<project>`` session would silently change what a test exercises.
+  ``_no_real_sessions`` patches both lookups to ``None`` by default; tests that
+  cover omp or jcode patch them explicitly (overriding this fixture).
 * ``adapter_fixture`` builds a ``TelegramAdapter`` with mocked core
   dependencies and an isolated chat-state file, shared by the adapter and
   model-switch test modules.
@@ -24,9 +24,12 @@ from ggchannels.core import AgentState
 
 
 @pytest.fixture(autouse=True)
-def _no_real_omp_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the omp transcript lookup out of the developer's real store."""
+def _no_real_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep transcript lookups out of the developer's real agent stores."""
     monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda _project: None)
+    monkeypatch.setattr(
+        adapter_module, "_find_jcode_session_path", lambda _project: None
+    )
 
 
 @pytest.fixture
