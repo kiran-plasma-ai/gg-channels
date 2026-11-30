@@ -5,13 +5,16 @@
 # tmpfs, and only the project directory is writable outside of the agent's
 # own state.
 #
-# NOTE: this drop-in sets AGENT_CMD itself, so it pins the agent for this
-# project: gg-core's per-start agent.conf is overridden and the session
-# marker records whatever gg *asked for*, not what runs. Edit the command
-# here to switch agents (and bind that agent's state/credential dirs).
+# NOTE: this drop-in does NOT pin the agent. It sets AGENT_CMD_WRAPPER and
+# gg@.service composes `"$AGENT_CMD_WRAPPER $AGENT_CMD"`, so gg-core's
+# per-start agent.conf keeps working: model flags and `--resume <id>` survive
+# the sandbox, and the session marker matches what actually runs. Choose the
+# agent with `gg agent gg-docent <agent>` (or the start argument); bind that
+# agent's state/credential dirs here.
+#
 # jcode: ~/.jcode (sessions/state) + ~/.config/jcode (credentials) +
-# ~/.cache/jcode (Mermaid render cache, re-created per session when missing);
-# omp: ~/.omp. Shared skills live in ~/.agents.
+# ~/.cache/jcode (Mermaid render cache); omp: ~/.omp. Shared skills live in
+# ~/.agents.
 #
 # Requirements: bubblewrap (bwrap) must be installed
 #
@@ -23,7 +26,7 @@
 #   systemctl --user restart gg@gg-docent
 
 [Service]
-Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
+Environment="AGENT_CMD_WRAPPER=/bin/bash -c '/usr/bin/bwrap \
   --ro-bind /usr /usr \
   --ro-bind /lib /lib \
   --ro-bind /lib64 /lib64 \
@@ -44,4 +47,4 @@ Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.local/bin/jcode --no-update 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
+  \"$@\" 2> >(/usr/bin/logger -t gg-bwrap-%i)' --"

@@ -1,6 +1,6 @@
 # gg-channels
 
-![python](https://img.shields.io/badge/python-3.11%2B-blue)
+![python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![telegram](https://img.shields.io/badge/telegram-bot%20%2B%20voice-2CA5E0)
 ![license](https://img.shields.io/badge/license-MIT-green)
 

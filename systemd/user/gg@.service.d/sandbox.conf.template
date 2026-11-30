@@ -5,15 +5,16 @@
 #
 # This sandbox restricts the AI agent to only access:
 # 1. Its project directory (~/PROJECTNAME)
-# 2. Required tools (~/.local, which is also where omp is installed)
-# 3. Agent configs (~/.agents, and ~/.omp for omp state/credentials/sessions)
+# 2. Required tools (~/.local, which is also where the agents are installed)
+# 3. Agent state/config (~/.jcode, ~/.config/jcode, ~/.cache/jcode for jcode;
+#    ~/.omp for omp) and shared skills (~/.agents)
 # 4. System files (read-only)
 #
-# NOTE: this drop-in overrides AGENT_CMD, so it wins over the per-session
-# agent.conf gg-core writes. Keep the agent in this file and the project's own
-# agent in sync (the bot resolves the agent from the marker, then the tmux
-# window, then the newest transcript, so a mismatch shows up as a wrong
-# /status or /model path before it breaks anything).
+# NOTE: this drop-in sets AGENT_CMD_WRAPPER, not AGENT_CMD. gg@.service composes
+# `"$AGENT_CMD_WRAPPER $AGENT_CMD"`, so the per-session agent.conf keeps
+# working: the agent choice, model flag and `--resume <id>` survive the
+# sandbox, and the session marker matches what actually runs. Pick the agent
+# with `gg agent <project> <agent>` (or the start argument).
 #
 # Usage:
 #   1. Copy this file to: ~/.config/systemd/user/gg@<project>.service.d/sandbox.conf
@@ -21,7 +22,7 @@
 #   3. systemctl --user restart gg@<project>
 
 [Service]
-Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
+Environment="AGENT_CMD_WRAPPER=/bin/bash -c '/usr/bin/bwrap \
   --ro-bind /usr /usr \
   --ro-bind /lib /lib \
   --ro-bind /lib64 /lib64 \
@@ -33,10 +34,13 @@ Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --tmpfs /tmp \
   --bind %h/%i %h/%i \
   --bind-try %h/.local %h/.local \
-  --bind-try %h/.agents %h/.agents \
+  --bind-try %h/.jcode %h/.jcode \
+  --bind-try %h/.config/jcode %h/.config/jcode \
+  --bind-try %h/.cache/jcode %h/.cache/jcode \
   --bind-try %h/.omp %h/.omp \
+  --bind-try %h/.agents %h/.agents \
   --chdir %h/%i \
   --unshare-all \
   --share-net \
   --die-with-parent \
-  %h/.local/bin/omp -c 2> >(/usr/bin/logger -t gg-bwrap-%i)'"
+  \"$@\" 2> >(/usr/bin/logger -t gg-bwrap-%i)' --"

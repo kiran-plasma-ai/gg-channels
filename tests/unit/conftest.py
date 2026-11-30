@@ -46,7 +46,7 @@ def adapter_fixture(tmp_path):
         ),
         patch(
             "ggchannels.telegram.adapter.format_for_telegram",
-            side_effect=lambda lines: "\n".join(lines),
+            side_effect=lambda lines, max_chars=4000: "\n".join(lines),
         ),
         patch("ggchannels.telegram.adapter.get_dedup") as mock_get_dedup,
         patch("ggchannels.telegram.adapter.recorded_agent", lambda p: None),

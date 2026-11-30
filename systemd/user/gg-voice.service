@@ -18,6 +18,8 @@ EnvironmentFile=%h/gg-channels/config/.env
 ExecStart=%h/gg-channels/.venv/bin/gg-voice
 Restart=on-failure
 RestartSec=5
+# Bound shutdown so a wedged updater or tmux call cannot hit the SIGKILL timeout.
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

@@ -1692,6 +1692,31 @@ def _project_agent(project: str) -> str:
     return _resolve_agent_for(project)
 
 
+#: A transcript written by an agent other than the recorded one is only a
+#: fallback while recent. Otherwise a fresh session whose own transcript has
+#: not been written yet can replay a previous agent's last answer.
+_TRANSCRIPT_FALLBACK_MAX_AGE = 3600.0
+
+
+def _transcript_for_kind(project: str, kind: str) -> tuple[Path | None, str]:
+    """Path and dispatch kind for one transcript format."""
+    if kind == "jcode":
+        return _find_jcode_session_path(project), "jcode-session"
+    if kind == "omp":
+        return _find_omp_session_path(project), "omp-session"
+    return _find_kimi_wire_path(project), "kimi-wire"
+
+
+def _fallback_transcript_is_fresh(path: Path) -> bool:
+    """True when a non-matching transcript is recent enough to trust."""
+    try:
+        return (time.time() - path.stat().st_mtime) < _TRANSCRIPT_FALLBACK_MAX_AGE
+    except OSError:
+        # Missing file: keep it so the caller's exists() check can fall back
+        # to the pane. Only a stale *existing* transcript is rejected.
+        return True
+
+
 def _structured_transcript(
     project: str, agent: str | None = None
 ) -> tuple[Path | None, str]:
@@ -1714,19 +1739,13 @@ def _structured_transcript(
         "omp": ("omp", "jcode", "kimi"),
         "kimi": ("kimi", "jcode", "omp"),
     }.get(preferred, ("jcode", "omp", "kimi"))
-    for kind in order:
-        if kind == "jcode":
-            path = _find_jcode_session_path(project)
-            if path is not None:
-                return path, "jcode-session"
-        elif kind == "omp":
-            path = _find_omp_session_path(project)
-            if path is not None:
-                return path, "omp-session"
-        else:
-            path = _find_kimi_wire_path(project)
-            if path is not None:
-                return path, "kimi-wire"
+    path, kind = _transcript_for_kind(project, order[0])
+    if path is not None:
+        return path, kind
+    for fallback in order[1:]:
+        path, kind = _transcript_for_kind(project, fallback)
+        if path is not None and _fallback_transcript_is_fresh(path):
+            return path, kind
     return None, "none"
 
 
@@ -2018,6 +2037,18 @@ def _omp_current_model(session_path: Path | None) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+def _jcode_current_model(session_path: Path | None) -> str | None:
+    """Model jcode last ran with (journal ``meta.model``)."""
+    if session_path is None or not session_path.exists():
+        return None
+    from gg_core.core.jcode import latest_jcode_model
+
+    try:
+        return latest_jcode_model(session_path)  # type: ignore[no-any-return]
+    except Exception:
+        return None
+
+
 def _current_model(project: str, agent: str) -> str | None:
     """Model a session is on: transcript spec, else the name its UI shows.
 
@@ -2035,8 +2066,8 @@ def _current_model(project: str, agent: str) -> str | None:
             current = _omp_current_model(path)
         elif kind == "kimi-wire":
             current = _kimi_current_model_alias(path)
-        # jcode: model/provider is launcher config, with no transcript switch
-        # event to read.
+        elif kind == "jcode-session":
+            current = _jcode_current_model(path)
     if current is None and agent == "omp":
         return _agent_ui_model(project)
     return current
@@ -2318,6 +2349,45 @@ def _tail_since_last_input(lines: list[str]) -> list[str]:
         if lines[i].lstrip().startswith("✨"):
             return lines[i + 1 :]
     return lines
+
+
+# Telegram's hard limit is 4096 characters; leave room for the newline that
+# joins chunks and for emoji/grapheme expansion.
+_TELEGRAM_TEXT_LIMIT = 3900
+# A runaway answer should not become hundreds of messages; keep it bounded.
+_TELEGRAM_TEXT_MAX = 100_000
+_TELEGRAM_CHUNK_DELAY = 0.3
+#: Graceful shutdown budget before the hard exit below. Leaves room inside
+#: systemd's TimeoutStopSec and avoids a SIGKILL delay on every restart.
+_SHUTDOWN_TIMEOUT = 10.0
+
+
+def _split_telegram_text(text: str, limit: int = _TELEGRAM_TEXT_LIMIT) -> list[str]:
+    """Split formatted text into Telegram-sized chunks at line boundaries.
+
+    Lines longer than ``limit`` are hard-split. Chunks are otherwise whole
+    lines, so Markdown-ish output stays readable.
+    """
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 # ---------------------------------------------------------------------------
@@ -3636,19 +3706,35 @@ class TelegramAdapter:
 
             if can_send:
                 if chat.outgoing_text:
-                    text = format_for_telegram(chat.outgoing_text)
+                    # Do not let the formatter truncate at 4000 chars: split
+                    # into Telegram-sized messages below instead.
+                    text = format_for_telegram(
+                        chat.outgoing_text, max_chars=_TELEGRAM_TEXT_MAX
+                    )
                     if text:
+                        chunks = _split_telegram_text(text)
+                        sent = 0
                         try:
-                            await self.bot.send_message(
-                                chat_id=chat_id,
-                                text=text,
-                                disable_web_page_preview=True,
+                            for index, chunk in enumerate(chunks):
+                                await self.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=chunk,
+                                    disable_web_page_preview=True,
+                                )
+                                self._log_sent_message(chat_id, chat.project, chunk)
+                                sent += 1
+                                chat.messages_sent += 1
+                                _vdebug(
+                                    f"Sent to chat {chat_id} "
+                                    f"({index + 1}/{len(chunks)}): {chunk[:50]}"
+                                )
+                                if index + 1 < len(chunks):
+                                    await asyncio.sleep(_TELEGRAM_CHUNK_DELAY)
+                            chat.last_message = time.time()
+                            logger.debug(
+                                f"Sent {len(chunks)} chunk(s) to chat {chat_id}: "
+                                f"{text[:100]}"
                             )
-                            self._log_sent_message(chat_id, chat.project, text)
-                            chat.last_message = now
-                            chat.messages_sent += 1
-                            _vdebug(f"Sent to chat {chat_id}: {text[:50]}")
-                            logger.debug(f"Sent text to chat {chat_id}: {text[:100]}")
                             # Clear waiting state when we get a response
                             chat.waiting_since = None
                             chat.waiting_idle_since = None
@@ -3660,10 +3746,13 @@ class TelegramAdapter:
                         except Exception as e:
                             logger.error(f"Failed to send to {chat_id}: {e}")
                             chat.errors_seen += 1
-                            # Keep the item queued: the transcript reader has
-                            # already consumed it, so dropping here would lose
-                            # the response for good. Cap retries so a
-                            # permanent failure eventually gives up.
+                            # Keep the unsent chunks queued: the transcript
+                            # reader has already consumed them, so dropping
+                            # here would lose the rest of the response. Cap
+                            # retries so a permanent failure eventually gives up.
+                            remaining = chunks[sent:]
+                            if remaining:
+                                chat.outgoing_text = remaining
                             chat.outgoing_retries += 1
                             if chat.outgoing_retries >= _MAX_SEND_RETRIES:
                                 logger.error(
@@ -5003,7 +5092,14 @@ async def run(token: str, default_project: str = "gg-manager") -> None:
     try:
         await stop_event.wait()
     finally:
-        await adapter.stop()
+        try:
+            await asyncio.wait_for(adapter.stop(), timeout=_SHUTDOWN_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Adapter stop timed out after %.0fs; exiting hard", _SHUTDOWN_TIMEOUT
+            )
+        except Exception as e:
+            logger.warning(f"Adapter stop failed: {e}")
         health_server.close()
         await health_server.wait_closed()
         # A wedged executor thread (e.g. a hung libtmux call) can keep the

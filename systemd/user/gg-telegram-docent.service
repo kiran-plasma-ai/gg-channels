@@ -19,6 +19,8 @@ ExecStart=%h/gg-channels/.venv/bin/gg-telegram --token ${GG_DOCENT_TOKEN} --proj
 # Always restart to handle tmux session restarts
 Restart=always
 RestartSec=5
+# Bound shutdown so a wedged updater or tmux call cannot hit the SIGKILL timeout.
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

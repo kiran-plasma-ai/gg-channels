@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from pathlib import Path
 
@@ -282,3 +284,62 @@ class TestJcodeTranscriptDispatch:
         )
         assert _find_jcode_session_path_uncached("proj") == expected
         assert calls == [None, "/srv/elsewhere"]
+
+    def test_stale_fallback_transcript_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A previous agent's old transcript must not be replayed."""
+        old = tmp_path / "omp.jsonl"
+        old.write_text("{}", encoding="utf-8")
+        stale = time.time() - adapter_module._TRANSCRIPT_FALLBACK_MAX_AGE - 60
+        os.utime(old, (stale, stale))
+        monkeypatch.setattr(
+            adapter_module, "_resolve_agent", lambda _p: ("jcode", "marker")
+        )
+        monkeypatch.setattr(adapter_module, "_find_jcode_session_path", lambda _p: None)
+        monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda _p: old)
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda _p: None)
+        assert _structured_transcript("proj", "jcode") == (None, "none")
+
+    def test_fresh_fallback_transcript_is_used(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        fresh = tmp_path / "omp.jsonl"
+        fresh.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(
+            adapter_module, "_resolve_agent", lambda _p: ("jcode", "marker")
+        )
+        monkeypatch.setattr(adapter_module, "_find_jcode_session_path", lambda _p: None)
+        monkeypatch.setattr(adapter_module, "_find_omp_session_path", lambda _p: fresh)
+        monkeypatch.setattr(adapter_module, "_find_kimi_wire_path", lambda _p: None)
+        assert _structured_transcript("proj", "jcode") == (fresh, "omp-session")
+
+
+class TestJcodeModel:
+    def test_current_model_reads_journal_meta(self, tmp_path: Path) -> None:
+        path = tmp_path / "session.json"
+        path.write_text("{}", encoding="utf-8")
+        journal = tmp_path / "session.journal.jsonl"
+        journal.write_text(
+            json.dumps({"meta": {"model": "deepseek-flash"}, "append_messages": []})
+            + "\n",
+            encoding="utf-8",
+        )
+        assert adapter_module._jcode_current_model(path) == "deepseek-flash"
+
+    def test_current_model_dispatches_for_jcode(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "session.json"
+        path.write_text("{}", encoding="utf-8")
+        journal = tmp_path / "session.journal.jsonl"
+        journal.write_text(
+            json.dumps({"meta": {"model": "gpt-5.2"}, "append_messages": []}) + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            adapter_module,
+            "_structured_transcript",
+            lambda project, agent=None: (path, "jcode-session"),
+        )
+        assert adapter_module._current_model("proj", "jcode") == "gpt-5.2"

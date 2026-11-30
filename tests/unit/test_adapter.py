@@ -910,6 +910,89 @@ class TestSendGeneratedFiles:
         mock_send.assert_not_called()
 
 
+class TestJcodePollDelivery:
+    """The polling loop must deliver a jcode transcript reply."""
+
+    @staticmethod
+    def _messages(text: str) -> list[dict]:
+        return [
+            {"id": "u1", "role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {
+                "id": "a1",
+                "role": "assistant",
+                "content": [{"type": "text", "text": text}],
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_poll_sends_jcode_reply(self, adapter_fixture, monkeypatch):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.json"
+        session.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(
+            adapter_module,
+            "_structured_transcript",
+            lambda project, agent=None: (session, "jcode-session"),
+        )
+        monkeypatch.setattr(
+            adapter_module, "_jcode_messages", lambda path: self._messages("All done.")
+        )
+        monkeypatch.setattr(
+            adapter_module,
+            "_detect_wire_state",
+            lambda project, agent=None: AgentState.IDLE,
+        )
+        adapter_module._jcode_readers.clear()
+
+        chat = adapter.get_chat(123)
+        chat.project = "proj"
+        chat.agent = "jcode"
+        chat.last_message = 0
+
+        await adapter._poll_chat(123)
+
+        adapter.bot.send_message.assert_awaited_once()
+        assert "All done." in adapter.bot.send_message.await_args.kwargs["text"]
+        assert chat.outgoing_text is None
+
+    @pytest.mark.asyncio
+    async def test_long_reply_is_split_into_messages(
+        self, adapter_fixture, monkeypatch
+    ):
+        adapter, tmp_path = adapter_fixture
+        session = tmp_path / "session.json"
+        session.write_text("{}", encoding="utf-8")
+        long_text = "\n".join(f"line {i:04d} " + "x" * 100 for i in range(120))
+        monkeypatch.setattr(
+            adapter_module,
+            "_structured_transcript",
+            lambda project, agent=None: (session, "jcode-session"),
+        )
+        monkeypatch.setattr(
+            adapter_module,
+            "_jcode_messages",
+            lambda path: self._messages(long_text),
+        )
+        monkeypatch.setattr(
+            adapter_module,
+            "_detect_wire_state",
+            lambda project, agent=None: AgentState.IDLE,
+        )
+        adapter_module._jcode_readers.clear()
+
+        chat = adapter.get_chat(123)
+        chat.project = "proj"
+        chat.agent = "jcode"
+        chat.last_message = 0
+
+        await adapter._poll_chat(123)
+
+        calls = adapter.bot.send_message.await_args_list
+        assert len(calls) >= 3
+        assert all(len(call.kwargs["text"]) <= 3900 for call in calls)
+        assert "line 0119" in calls[-1].kwargs["text"]
+
+
 class TestPollChatQueue:
     """Test that _poll_chat queues wire text/questions across rate-limited polls."""
 
