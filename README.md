@@ -19,6 +19,26 @@ production-hardened bot that survives restarts without losing a message.
 - **Voice server** (`ggchannels.voice`) — WebSocket server for real-time voice interaction
   with agents.
 
+### Supported harnesses
+
+gg-channels does not launch agents itself: it drives the sessions managed by
+[gg-core](https://github.com/kiran-plasma-ai/gg-core), so every harness gg-core supports
+works here. `jcode` is the default; select another with `gg start <project> <agent>` or
+`GG_DEFAULT_AGENT`. Override any launch command with `GG_<AGENT>_CMD` (for example
+`GG_KIMI_CMD`, `GG_CUSTOM_CMD`), using `{project}` and `{model}` placeholders where the
+command needs them.
+
+| agent | harness | upstream |
+|---|---|---|
+| `jcode` (default) | Jcode | [1jehuang/jcode](https://github.com/1jehuang/jcode) |
+| `omp` | oh-my-pi (`omp`) | [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi) |
+| `dsh` | DeepSeek Harness TUI (`dsh-tui`) | [ccch1mneyyy/dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI) |
+| `kimi` | kimi-code | [whitesmith/kimi-code](https://github.com/whitesmith/kimi-code) |
+| `coder`, `grok`, `minimax` | coder.rs, model variants (`-m kimi` / `grok` / `minimax`) | no public upstream link found |
+| `gemini` | Gemini CLI | [google-gemini/gemini-cli](https://github.com/google-gemini/gemini-cli) |
+| `opencode` | opencode | [sst/opencode](https://github.com/sst/opencode) |
+| `custom` | your own command | requires `GG_CUSTOM_CMD` |
+
 ## Quickstart
 
 ```sh
