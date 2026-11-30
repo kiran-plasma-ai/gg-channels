@@ -33,3 +33,23 @@ def test_sandbox_template_runs_omp() -> None:
     assert "kimi-cli" not in content, "sandbox template must not use old kimi-cli"
     assert "%h/.local/bin/omp" in content, "sandbox template should run the omp binary"
     assert "%h/.omp" in content, "sandbox template should bind omp's state dir"
+
+
+def test_docent_sandbox_runs_jcode_with_state_and_cache() -> None:
+    """The docent sandbox must bind everything jcode writes."""
+    repo_root = Path(__file__).parent.parent.parent
+    example = (
+        repo_root
+        / "systemd"
+        / "user"
+        / "gg@.service.d"
+        / "sandbox-docent.conf.example"
+    )
+    assert example.exists(), "docent sandbox example should exist"
+    content = example.read_text()
+    assert "%h/.local/bin/jcode" in content, "docent sandbox should run jcode"
+    assert "%h/.jcode" in content, "docent sandbox should bind jcode's state dir"
+    assert "%h/.config/jcode" in content, "docent sandbox should bind jcode config"
+    assert "%h/.cache/jcode" in content, (
+        "docent sandbox should bind jcode's cache (Mermaid renders)"
+    )

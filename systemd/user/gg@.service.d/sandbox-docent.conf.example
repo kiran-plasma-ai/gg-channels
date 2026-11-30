@@ -9,7 +9,8 @@
 # project: gg-core's per-start agent.conf is overridden and the session
 # marker records whatever gg *asked for*, not what runs. Edit the command
 # here to switch agents (and bind that agent's state/credential dirs).
-# jcode: ~/.jcode (sessions/state) + ~/.config/jcode (credentials);
+# jcode: ~/.jcode (sessions/state) + ~/.config/jcode (credentials) +
+# ~/.cache/jcode (Mermaid render cache, re-created per session when missing);
 # omp: ~/.omp. Shared skills live in ~/.agents.
 #
 # Requirements: bubblewrap (bwrap) must be installed
@@ -36,6 +37,7 @@ Environment="AGENT_CMD=/bin/bash -c 'set -o pipefail; /usr/bin/bwrap \
   --bind-try %h/.local %h/.local \
   --bind-try %h/.jcode %h/.jcode \
   --bind-try %h/.config/jcode %h/.config/jcode \
+  --bind-try %h/.cache/jcode %h/.cache/jcode \
   --bind-try %h/.omp %h/.omp \
   --bind-try %h/.agents %h/.agents \
   --chdir %h/gg-docent \
