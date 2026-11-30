@@ -173,7 +173,7 @@ deploy: quality
 	@$(GATEWAY_SSH) 'find $(GATEWAY_DIR) -name "*.pyc" -delete 2>/dev/null || true'
 	@echo ""
 	@echo "[5/8] Ensuring gg-channels venv exists..."
-	@$(GATEWAY_SSH) 'test -d "$(GATEWAY_VENV)" || uv venv $(GATEWAY_VENV) --python 3.13'
+	@$(GATEWAY_SSH) 'test -d "$$HOME/gg-channels/.venv" || uv venv "$$HOME/gg-channels/.venv" --python 3.13'
 	@echo ""
 	@echo "[6/8] Removing stale root package shadow and reinstalling gg-channels..."
 	@$(GATEWAY_SSH) 'cd $(GATEWAY_DIR) && rm -rf ggchannels && uv sync --reinstall-package gg-core 2>&1 | tail -5 && uv pip install -e . >/dev/null'
