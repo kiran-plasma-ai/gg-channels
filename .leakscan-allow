@@ -29,3 +29,6 @@ src/ggchannels/telegram/adapter\.py:
 ^\.repobeagleignore:
 # This file itself.
 ^\.leakscan-allow:
+# generate-registry.py prints a systemd Requires= diagram containing unit names
+# like gg@gg-voice.service; the e-mail regex matches the "name@unit" form.
+scripts/generate-registry\.py:.*gg@gg-[a-z-]+\.service
